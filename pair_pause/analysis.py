@@ -110,7 +110,7 @@ class AI:
         return data
 
     async def review(self, messages, memory):
-        data = await self.call(REVIEW, {"dialogue": messages, "agreements_on_record": memory}, 800)
+        data = await self.call(REVIEW, {"dialogue": messages, "background": memory}, 800)
         if type(data.get("pause")) is not bool:
             raise InvalidAnswer("invalid pause")
         common, a, b = None, None, None
@@ -119,7 +119,11 @@ class AI:
                 common = clean(data["common"], 550)
             else:
                 a, b = clean(data.get("A"), 550), clean(data.get("B"), 550)
-        return (common, a, b), agreements(data.get("agreements"), messages, {messages[-1]["id"]})
+        # A valid de-escalation response is useful even when the model omits
+        # the optional list of new agreements. Never store echoed background.
+        new_items = data.get("agreements")
+        items = agreements(new_items, messages, {messages[-1]["id"]}) if isinstance(new_items, list) else []
+        return (common, a, b), items
 
     async def archive(self, messages, new_ids):
         data = await self.call(ARCHIVE, messages, 1400)

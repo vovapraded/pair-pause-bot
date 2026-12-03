@@ -150,6 +150,16 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             Memory(self.cfg.path, -555)
 
+    async def test_advice_survives_omitted_agreements(self):
+        ai = AI(None, self.cfg)
+        ai.call = AsyncMock(return_value={
+            "pause": True, "common": "Сделайте паузу.", "A": "", "B": "",
+            "agreements_on_record": ["Старое решение"],
+        })
+        tips, new_items = await ai.review([{"id": 1}], ["Старое решение"])
+        self.assertEqual(tips, ("Сделайте паузу.", None, None))
+        self.assertEqual(new_items, [])
+
     async def test_ai_input_and_malformed_output(self):
         def reply(req):
             data = json.loads(req.content)
