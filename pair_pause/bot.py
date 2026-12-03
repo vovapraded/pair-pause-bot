@@ -11,6 +11,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
 from .analysis import AI, InvalidAnswer, advice_key
 from .config import Config
+from .journal import Journal
 from .memory import Memory, ai_rows
 from .quota import DailyQuotaExceeded, Quota, utc_day
 
@@ -46,6 +47,7 @@ def store_findings(db, items, messages, zone):
 class PairBot:
     def __init__(self, cfg, db, ai):
         self.cfg, self.db, self.ai = cfg, db, ai
+        self.journal = Journal(db)
         self.quota = Quota(ai.client, cfg, db)
         self.backoff_until = 0
 
@@ -158,6 +160,16 @@ class PairBot:
             )
         return "Ставлю чат на паузу"
 
+    async def start_pause(self, msg, bot, stamp):
+        current = now()
+        if current - stamp > 120 or min(current, stamp) < self.db.state("pause_until"):
+            return False
+        pause_until = current + self.cfg.pause * 60
+        self.db.state_set("pause_until", pause_until)
+        state = await self.mute_pair(bot, msg.chat.type, pause_until)
+        await msg.reply_text(f"⏸ {state} на {self.cfg.pause} мин.")
+        return True
+
     async def message(self, update, context):
         actor = self.actor(update)
         if not actor:
@@ -186,21 +198,28 @@ class PairBot:
             today = datetime.fromtimestamp(changed or stamp, self.cfg.zone).date().isoformat()
             dialogue = ai_rows(recent, self.cfg.zone)
             memory = self.db.applicable(recent, today)
-            should_pause, items = await self.ai.review(dialogue, memory)
-            if not edited:
-                store_findings(self.db, items, recent, self.cfg.zone)
-            if (
-                not flags["tension"]
-                or not should_pause
-                or now() - (changed or stamp) > 120
-                or min(now(), changed or stamp) < self.db.state("pause_until")
-            ):
+            early = flags.get("early", False)
+            paused = early and await self.start_pause(msg, context.bot, changed or stamp)
+            if not early or flags["agreement"] or flags.get("memory"):
+                should_pause, items, notes = await self.ai.review(dialogue, memory)
+                if not edited:
+                    store_findings(self.db, items, recent, self.cfg.zone)
+                    if notes:
+                        try:
+                            self.journal.record(notes)
+                        except OSError as exc:
+                            LOG.warning("Journal write failed (%s)", type(exc).__name__)
+                if not early and flags["tension"] and should_pause:
+                    paused = await self.start_pause(msg, context.bot, changed or stamp)
+            if not paused:
                 return
-            pause_until = now() + self.cfg.pause * 60
-            self.db.state_set("pause_until", pause_until)
-            state = await self.mute_pair(context.bot, msg.chat.type, pause_until)
-            await msg.reply_text(f"⏸ {state} на {self.cfg.pause} мин.")
-            advice = await self.ai.guide(dialogue, memory, self.db.previous_advice())
+            try:
+                journal = self.journal.relevant(dialogue)
+            except OSError as exc:
+                LOG.warning("Journal read failed (%s)", type(exc).__name__)
+                journal = []
+            background = {"agreements": memory, "memory.md": journal}
+            advice = await self.ai.guide(dialogue, background, self.db.previous_advice())
         except DailyQuotaExceeded:
             self.db.state_set("quota_empty", utc_day().toordinal())
             await self.quota.notify(context.bot)

@@ -16,6 +16,7 @@ class Memory:
     """One configured Telegram group per database."""
 
     def __init__(self, path: Path, group: int):
+        self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=15)
         self.db.row_factory = sqlite3.Row

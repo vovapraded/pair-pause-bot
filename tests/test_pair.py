@@ -10,10 +10,11 @@ from zoneinfo import ZoneInfo
 import httpx
 from telegram.error import BadRequest
 
-from pair_pause.analysis import AI, InvalidAnswer, advice_key, agreements, read_advice
+from pair_pause.analysis import AI, InvalidAnswer, advice_key, agreements, journal_notes, read_advice
 from pair_pause.bot import PairBot
 from pair_pause.config import Config
 from pair_pause.import_history import ingest, read_export
+from pair_pause.journal import Journal
 from pair_pause.memory import Memory
 from pair_pause.quota import DailyQuotaExceeded
 
@@ -69,7 +70,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def conversation(self, tips, items=None):
         await self.app.message(self.update(1, 20, "Первое сообщение"), self.ctx)
         self.ai.screen.return_value = {"tension": True, "agreement": False}
-        self.ai.review.return_value = True, items or []
+        self.ai.review.return_value = True, items or [], []
         self.ai.guide.return_value = tips
         msg = self.update(2, 30, "Второе сообщение")
         await self.app.message(msg, self.ctx)
@@ -154,7 +155,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await self.app.message(self.update(2, 30, "Ответ"), self.ctx)
         self.ai.screen.side_effect = None
         self.ai.screen.return_value = {"tension": True, "agreement": False}
-        self.ai.review.return_value = True, []
+        self.ai.review.return_value = True, [], []
         msg = self.update(3, 30, "Давнее")
         msg.message.date = datetime.fromtimestamp(STAMP - 121, UTC)
         await self.app.message(msg, self.ctx)
@@ -187,14 +188,14 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 "agreements_on_record": ["Старое решение"],
             }
         )
-        should_pause, new_items = await ai.review([{"id": 1}], ["Старое решение"])
+        should_pause, new_items, notes = await ai.review([{"id": 1}], ["Старое решение"])
         self.assertTrue(should_pause)
         self.assertEqual(new_items, [])
 
     async def test_messages_and_edits_during_pause_are_analyzed_without_extending_mute(self):
         await self.conversation(("Выберите время разговора.", None, None))
         deadline = self.mem.state("pause_until")
-        self.ai.review.return_value = True, [("Купить билеты", None, [2, 3])]
+        self.ai.review.return_value = True, [("Купить билеты", None, [2, 3])], []
         await self.app.message(self.update(3, 20, "Да, купим билеты."), self.ctx)
         self.assertEqual(self.mem.list()[0]["text"], "Купить билеты")
         message = self.update(1, 20, "Уточняю про билеты.").message
@@ -216,7 +217,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ai.screen.await_count, 2)
         self.bot.restrict_chat_member.assert_not_awaited()
         self.ai.screen.return_value = {"tension": True, "agreement": False}
-        self.ai.review.return_value = True, []
+        self.ai.review.return_value = True, [], []
         self.ai.guide.return_value = ("Выберите, когда вернуться к разговору.", None, None)
         msg = self.update(3, 30, "Ты безнадёжный, всё портишь!")
         await self.app.message(msg, self.ctx)
@@ -238,6 +239,47 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.state("pause_until"), STAMP + 300)
             self.assertEqual(db.state("next_pause"), 0)
             db.db.close()
+
+    async def test_saved_outcome_is_used_on_first_hostile_message_after_restart(self):
+        body = "Мне помогло сверить расписание поездов вместе."
+        row = {"id": 1, "actor": "A", "time": "2026-04-15", "text": body}
+        raw = {
+            "kind": "helped",
+            "id": 1,
+            "quote": body,
+            "action_id": 1,
+            "action_quote": "сверить расписание поездов вместе",
+        }
+        self.ai.screen.return_value = {"tension": False, "early": False, "agreement": False, "memory": True}
+        self.ai.review.return_value = False, [], journal_notes([raw], [row], {1})
+        await self.app.message(self.update(1, 20, body), self.ctx)
+        path = self.cfg.path.with_name("memory.md")
+        self.assertIn("Что помогло", path.read_text())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(Journal(self.mem).record(self.ai.review.return_value[2]), 0)
+        self.ai.review.reset_mock()
+        self.ai.screen.return_value = {"tension": True, "early": True, "agreement": False, "memory": False}
+        self.ai.guide.return_value = ("Сверьте расписание поездов.", None, None)
+        app = PairBot(self.cfg, self.mem, self.ai)
+        m = self.update(2, 30, "Как же достало, что ты опять врёшь про билеты!")
+        await app.message(m, self.ctx)
+        self.ai.review.assert_not_awaited()
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+        self.assertIn(body, self.ai.guide.await_args.args[1]["memory.md"][0])
+
+    def test_journal_rejects_unconfirmed_outcomes_and_wrong_sources(self):
+        action = {"id": 1, "actor": "A", "time": "2026-04-15", "text": "Посмотрим расписание вместе."}
+        note = {"kind": "helped", "id": 2, "action_id": 1, "action_quote": "расписание вместе"}
+        for body in ("Вдруг это поможет?", "Мне это не помогло.", "Мне это помогло бы."):
+            reply = {**action, "id": 2, "actor": "B", "text": body}
+            self.assertFalse(journal_notes([{**note, "quote": body}], [action, reply], {2}))
+        reply = {**action, "id": 2, "actor": "B", "text": "Да, это помогло."}
+        note["quote"] = reply["text"]
+        rows = [action, reply]
+        self.assertIn("расписание вместе", journal_notes([note], rows, {2})[0][2])
+        self.assertFalse(journal_notes([note], rows, {1}))
+        self.assertFalse(journal_notes([{**note, "action_quote": "переписать билет"}], rows, {2}))
+        self.assertFalse(journal_notes([{**note, "action_id": None}], rows, {2}))
 
     def test_solo_advice_requires_real_evidence_only_from_present_speakers(self):
         for speaker, silent in (("A", "B"), ("B", "A")):
@@ -315,7 +357,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         }
         rows = read_export(export, self.cfg)
         self.assertEqual([r["id"] for r in rows], [10, 12])
-        self.ai.archive.return_value = [("Бронировать заранее", None, [10, 12])]
+        self.ai.archive.return_value = [("Бронировать заранее", None, [10, 12])], []
         self.assertEqual(await ingest(self.mem, self.ai, self.cfg, rows, "import:test"), 1)
         self.assertEqual(await ingest(self.mem, self.ai, self.cfg, rows, "import:test"), 0)
         self.assertEqual(self.ai.archive.await_count, 1)

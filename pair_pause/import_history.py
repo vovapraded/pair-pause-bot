@@ -12,6 +12,7 @@ import httpx
 from .analysis import AI, InvalidAnswer
 from .bot import store_findings
 from .config import Config
+from .journal import Journal
 from .memory import Memory, ai_rows
 from .quota import DailyQuotaExceeded, utc_day
 
@@ -51,14 +52,16 @@ def read_export(data, cfg):
 
 
 async def ingest(db, ai, cfg, rows, key):
+    journal = Journal(db)
     start = db.state(key)
     added = 0
     for pos in range(start, len(rows), BATCH):
         batch = rows[max(0, pos - OVERLAP) : pos + BATCH]
         new_ids = {row["id"] for row in rows[pos : pos + BATCH]}
-        if len({r["actor"] for r in batch}) == 2:
-            items = await ai.archive(ai_rows(batch, cfg.zone, length=1100), new_ids)
-            added += store_findings(db, items, batch, cfg.zone)
+        items, notes = await ai.archive(ai_rows(batch, cfg.zone, length=1100), new_ids)
+        added += store_findings(db, items, batch, cfg.zone)
+        if notes:
+            journal.record(notes)
         db.state_set(key, min(pos + BATCH, len(rows)))
     return added
 
@@ -66,7 +69,7 @@ async def ingest(db, ai, cfg, rows, key):
 async def run(path):
     cfg = Config.load(telegram=False)
     raw = path.read_bytes()
-    key = "import:" + hashlib.sha256(raw).hexdigest()
+    key = "import:journal:" + hashlib.sha256(raw).hexdigest()
     rows = read_export(json.loads(raw), cfg)
     db = Memory(cfg.path, cfg.chat)
     try:

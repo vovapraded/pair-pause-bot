@@ -9,5 +9,6 @@ __pycache__/
 data/
 imports/
 *.sqlite*
+memory.md
 result*.json
 .DS_Store
