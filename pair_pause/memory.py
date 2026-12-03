@@ -35,6 +35,12 @@ class Memory:
             self.db.execute("BEGIN IMMEDIATE")
             if "edited_at" not in {r["name"] for r in self.db.execute("PRAGMA table_info(recent)")}:
                 self.db.execute("ALTER TABLE recent ADD COLUMN edited_at INTEGER")
+            # Older versions included an additional five minutes after the mute.
+            self.db.execute(
+                """INSERT INTO state(k,v) SELECT 'pause_until', MAX(0,v-300) FROM state WHERE k='next_pause'
+                   ON CONFLICT(k) DO UPDATE SET v=MAX(state.v,excluded.v)"""
+            )
+            self.db.execute("DELETE FROM state WHERE k='next_pause'")
             self.db.execute(
                 "INSERT INTO instance SELECT ? WHERE NOT EXISTS (SELECT 1 FROM instance)", (group,)
             )

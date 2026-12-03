@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from telegram.error import BadRequest
 
-from pair_pause.analysis import AI, InvalidAnswer, advice_key, agreements
+from pair_pause.analysis import AI, InvalidAnswer, advice_key, agreements, read_advice
 from pair_pause.bot import PairBot
 from pair_pause.config import Config
 from pair_pause.import_history import ingest, read_export
@@ -40,6 +40,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.mem = Memory(self.cfg.path, self.cfg.chat)
         self.addCleanup(self.mem.db.close)
         self.ai = AsyncMock()
+        self.ai.screen.return_value = {"tension": False, "agreement": False}
         self.app = PairBot(self.cfg, self.mem, self.ai)
         self.bot = AsyncMock()
         self.bot.id = 99
@@ -66,10 +67,10 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         return NS(message=msg)
 
     async def conversation(self, tips, items=None):
+        await self.app.message(self.update(1, 20, "Первое сообщение"), self.ctx)
         self.ai.screen.return_value = {"tension": True, "agreement": False}
         self.ai.review.return_value = True, items or []
         self.ai.guide.return_value = tips
-        await self.app.message(self.update(1, 20, "Первое сообщение"), self.ctx)
         msg = self.update(2, 30, "Второе сообщение")
         await self.app.message(msg, self.ctx)
         return msg.message.reply_text.await_args_list
@@ -100,7 +101,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         calls = await self.conversation(None)
         self.assertEqual(len(calls), 1)
         self.assertIn("на 5 мин.", calls[0].args[0])
-        self.assertGreater(self.mem.state("next_pause"), STAMP)
+        self.assertEqual(self.mem.state("pause_until"), STAMP + 300)
 
     async def test_failure_on_second_restriction_releases_first(self):
         deadline = None
@@ -119,7 +120,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
         self.bot.restrict_chat_member.side_effect = restrict
         self.bot.get_chat_member.side_effect = member
-        result = await self.app.mute_pair(self.bot, "supergroup")
+        result = await self.app.mute_pair(self.bot, "supergroup", STAMP + 300)
         self.assertIn("добровольную", result)
         self.assertTrue(self.bot.restrict_chat_member.await_args.args[2].can_send_messages)
 
@@ -192,7 +193,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_messages_and_edits_during_pause_are_analyzed_without_extending_mute(self):
         await self.conversation(("Выберите время разговора.", None, None))
-        deadline = self.mem.state("next_pause")
+        deadline = self.mem.state("pause_until")
         self.ai.review.return_value = True, [("Купить билеты", None, [2, 3])]
         await self.app.message(self.update(3, 20, "Да, купим билеты."), self.ctx)
         self.assertEqual(self.mem.list()[0]["text"], "Купить билеты")
@@ -203,11 +204,54 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await self.app.message(update, self.ctx)
         self.assertEqual(self.ai.screen.await_args.args[0][-1]["text"], message.text)
         self.assertIn("edited_at", self.ai.screen.await_args.args[0][-1])
-        self.assertEqual(self.ai.screen.await_count, 3)
+        self.assertEqual(self.ai.screen.await_count, 4)
         self.assertEqual(self.ai.guide.await_count, 1)
         self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
-        self.assertEqual(self.mem.state("next_pause"), deadline)
+        self.assertEqual(self.mem.state("pause_until"), deadline)
         message.reply_text.assert_not_awaited()
+
+    async def test_unanswered_messages_can_trigger_pause_and_restart_at_deadline(self):
+        for mid in (1, 2):
+            await self.app.message(self.update(mid, 30, "Оставлю записку у двери."), self.ctx)
+        self.assertEqual(self.ai.screen.await_count, 2)
+        self.bot.restrict_chat_member.assert_not_awaited()
+        self.ai.screen.return_value = {"tension": True, "agreement": False}
+        self.ai.review.return_value = True, []
+        self.ai.guide.return_value = ("Выберите, когда вернуться к разговору.", None, None)
+        msg = self.update(3, 30, "Ты безнадёжный, всё портишь!")
+        await self.app.message(msg, self.ctx)
+        self.assertEqual({row["actor"] for row in self.ai.review.await_args.args[0]}, {"B"})
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+        self.assertEqual(msg.message.reply_text.await_count, 2)
+        self.assertEqual(self.mem.state("pause_until"), STAMP + 300)
+        with patch("pair_pause.bot.now", return_value=STAMP + 301):
+            for mid, delta in [(4, 299), (5, 301)]:
+                msg = self.update(mid, 30, "От тебя одни проблемы!")
+                msg.message.date = datetime.fromtimestamp(STAMP + delta, UTC)
+                await self.app.message(msg, self.ctx)
+                self.assertEqual(self.bot.restrict_chat_member.await_count, 2 if mid == 4 else 4)
+
+    def test_existing_cooldown_migrates_once_to_actual_pause_end(self):
+        self.mem.state_set("next_pause", STAMP + 600)
+        for _ in range(2):
+            db = Memory(self.cfg.path, self.cfg.chat)
+            self.assertEqual(db.state("pause_until"), STAMP + 300)
+            self.assertEqual(db.state("next_pause"), 0)
+            db.db.close()
+
+    def test_solo_advice_requires_real_evidence_only_from_present_speakers(self):
+        for speaker, silent in (("A", "B"), ("B", "A")):
+            rows = [{"actor": speaker, "text": "Вечно ты забываешь ключи!"}]
+            data = {
+                "anchor" + speaker: "забываешь ключи",
+                "anchor" + silent: "",
+                "A": "Выбери одно действие с ключами.",
+                "B": "Выбери время для ответа.",
+            }
+            self.assertEqual(read_advice(data, rows, set()), (None, data["A"], data["B"]))
+            for field in ("anchor" + speaker, "anchor" + silent):
+                with self.assertRaises(InvalidAnswer):
+                    read_advice({**data, field: "Я всё исправлю!"}, rows, set())
 
     async def test_generic_and_repeated_guidance_retried_or_suppressed(self):
         ai = AI(None, self.cfg)

@@ -107,7 +107,7 @@ class PairBot:
                 )
         await msg.reply_text(answer)
 
-    async def mute_pair(self, bot, chat_type):
+    async def mute_pair(self, bot, chat_type, pause_until):
         cfg = self.cfg
         soft = "Предлагаю обоим сделать добровольную паузу"
         if chat_type != "supergroup":
@@ -122,7 +122,7 @@ class PairBot:
                     return soft
         except TelegramError:
             return soft
-        until = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=cfg.pause)
+        until = datetime.fromtimestamp(pause_until, timezone.utc)
         attempted = []
         try:
             for uid in cfg.people:
@@ -177,7 +177,7 @@ class PairBot:
         recent = self.db.window()
         if edited:
             recent.sort(key=lambda m: m["id"] == msg.message_id)
-        if len({m["actor"] for m in recent}) < 2 or now() < self.backoff_until:
+        if now() < self.backoff_until:
             return
         try:
             flags = await self.ai.screen(ai_rows(recent[-6:], self.cfg.zone, length=320))
@@ -193,11 +193,12 @@ class PairBot:
                 not flags["tension"]
                 or not should_pause
                 or now() - (changed or stamp) > 120
-                or self.db.state("next_pause") > now()
+                or min(now(), changed or stamp) < self.db.state("pause_until")
             ):
                 return
-            self.db.state_set("next_pause", now() + (self.cfg.pause + 5) * 60)
-            state = await self.mute_pair(context.bot, msg.chat.type)
+            pause_until = now() + self.cfg.pause * 60
+            self.db.state_set("pause_until", pause_until)
+            state = await self.mute_pair(context.bot, msg.chat.type, pause_until)
             await msg.reply_text(f"⏸ {state} на {self.cfg.pause} мин.")
             advice = await self.ai.guide(dialogue, memory, self.db.previous_advice())
         except DailyQuotaExceeded:
