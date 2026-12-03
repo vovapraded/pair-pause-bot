@@ -15,7 +15,14 @@ from telegram import (
     InlineKeyboardMarkup,
 )
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    ChatMemberHandler,
+    CommandHandler,
+    MessageHandler,
+    filters,
+)
 
 from .analysis import AI, InvalidAnswer, advice_key
 from .config import Config
@@ -41,12 +48,28 @@ HELP = """Я помогаю взять паузу в споре и веду об
 /forget номер или тема — удалить запись
 Обратись ко мне по @имени: «запомни …», «убери запись о …» или «сожми память».
 Кнопками под сообщением о паузе каждый может оценить моё решение.
+Досрочно снять паузу с обоих может тот, кому была адресована реплика.
 /quota — остаток бесплатной квоты AI и время обновления
 Свежие реплики для анализа обрабатывает Cloudflare Workers AI."""
 
 
 def now():
     return int(time.time())
+
+
+def is_our_mute(member, deadline):
+    return bool(
+        deadline
+        and member.status == "restricted"
+        and not member.can_send_messages
+        and int(member.until_date.timestamp()) == deadline
+    )
+
+
+def can_speak(member):
+    return member.status in {"member", "administrator", "creator"} or (
+        member.status == "restricted" and member.is_member and member.can_send_messages
+    )
 
 
 class PairBot:
@@ -57,6 +80,7 @@ class PairBot:
         self.backoff_until = 0
         self.screen_slots = asyncio.Semaphore(3)
         self.followup_slots = asyncio.Semaphore(2)
+        self.pause_lock = asyncio.Lock()
         self.memory_locks = {actor: asyncio.Lock() for actor in ("A", "B")}
 
     def actor(self, update):
@@ -98,22 +122,24 @@ class PairBot:
             me, *members = await asyncio.gather(
                 *(bot.get_chat_member(cfg.chat, uid) for uid in (bot.id, *cfg.people))
             )
-            if not getattr(me, "can_restrict_members", False) or any(m.status != "member" for m in members):
+            previous = {uid: self.db.state(f"mute_{uid}") for uid in cfg.people}
+            if not getattr(me, "can_restrict_members", False) or any(
+                member.status != "member" and not is_our_mute(member, previous[uid])
+                for uid, member in zip(cfg.people, members, strict=True)
+            ):
                 return soft
         except TelegramError:
             return soft
-        until = datetime.fromtimestamp(pause_until, timezone.utc)
+        # Renew an existing mute last so a rejected renewal leaves its original expiry in place.
+        original = {
+            uid: previous[uid] if member.status == "restricted" else 0
+            for uid, member in zip(cfg.people, members, strict=True)
+        }
         attempted = []
         try:
-            for uid in cfg.people:
+            for uid in sorted(cfg.people, key=original.get):
                 attempted.append(uid)
-                await bot.restrict_chat_member(
-                    cfg.chat,
-                    uid,
-                    ChatPermissions.no_permissions(),
-                    until_date=until,
-                    use_independent_chat_permissions=True,
-                )
+                await self.set_mute(bot, uid, pause_until)
         except TelegramError as exc:
             # A network timeout may follow a successful server-side restriction.
             if isinstance(exc, (BadRequest, Forbidden, RetryAfter)):
@@ -122,21 +148,33 @@ class PairBot:
             for uid in attempted:
                 try:
                     member = await bot.get_chat_member(cfg.chat, uid)
-                    if member.status == "restricted" and member.until_date == until:
-                        await bot.restrict_chat_member(
-                            cfg.chat,
-                            uid,
-                            ChatPermissions.all_permissions(),
-                            use_independent_chat_permissions=True,
-                        )
+                    if is_our_mute(member, pause_until):
+                        # Telegram treats deadlines less than 30 seconds away as permanent.
+                        if now() < original[uid] <= now() + 30:
+                            self.db.state_set(f"mute_{uid}", pause_until)
+                            unresolved = True
+                            continue
+                        await self.set_mute(bot, uid, original[uid] if original[uid] > now() else 0)
                 except TelegramError:
+                    self.db.state_set(f"mute_{uid}", pause_until)
                     unresolved = True
             return (
                 "Не удалось проверить общую паузу. Временное ограничение могло сохраниться"
                 if unresolved
                 else soft
             )
+        self.db.set_states(**{f"mute_{uid}": pause_until for uid in cfg.people})
         return "Ставлю чат на паузу"
+
+    async def set_mute(self, bot, uid, deadline):
+        opts = {"until_date": datetime.fromtimestamp(deadline, timezone.utc)} if deadline else {}
+        await bot.restrict_chat_member(
+            self.cfg.chat,
+            uid,
+            ChatPermissions.no_permissions() if deadline else ChatPermissions.all_permissions(),
+            use_independent_chat_permissions=True,
+            **opts,
+        )
 
     async def memory_dialog(self, msg, bot, actor, request, prior):
         async with self.memory_locks[actor]:
@@ -241,17 +279,127 @@ class PairBot:
         saved = self.db.vote(msg.message_id, actor, query.data == "pause:yes")
         await query.answer("Оценка учтена. Её можно изменить." if saved else "Эта оценка уже недоступна.")
 
-    async def start_pause(self, msg, bot, stamp, cue):
-        current = now()
-        # Claim before the first await: concurrent decisions must share a single pause.
-        if current - stamp > 120 or min(current, stamp) < self.db.state("pause_until"):
-            return False
-        pause_until = current + self.cfg.pause * 60
-        self.db.state_set("pause_until", pause_until)
-        state = await self.mute_pair(bot, msg.chat.type, pause_until)
-        announcement = await msg.reply_text(f"⏸ {state} на {self.cfg.pause} мин.", reply_markup=FEEDBACK)
-        self.db.record_pause(announcement.message_id, cue)
-        return True
+    def reopen_pause(self, stamp, update_id):
+        if self.db.state("pause_until") > stamp and not self.db.state("release_update"):
+            self.db.set_states(pause_until=stamp, release_update=update_id)
+
+    async def member_changed(self, update, context):
+        change = update.chat_member
+        old, new = change.old_chat_member, change.new_chat_member
+        uid = new.user.id
+        if (
+            change.chat.id != self.cfg.chat
+            or uid not in self.cfg.people
+            or change.from_user.id == context.bot.id
+        ):
+            return
+        async with self.pause_lock:
+            deadline = self.db.state(f"mute_{uid}")
+            stamp = int(change.date.timestamp())
+            if (
+                stamp >= deadline
+                or update.update_id <= self.db.state("pause_trigger_update")
+                or not is_our_mute(old, deadline)
+                or is_our_mute(new, deadline)
+            ):
+                return
+            if can_speak(new) and deadline == self.db.state("pause_until"):
+                self.reopen_pause(stamp, update.update_id)
+            self.db.state_set(f"mute_{uid}", 0)
+
+    async def release(self, update, context):
+        query = update.callback_query
+        msg, uid = query.message, query.from_user.id
+        if not msg or msg.chat.id != self.cfg.chat or uid not in self.cfg.people:
+            await query.answer("Эта кнопка доступна участникам вашей группы.")
+            return
+        async with self.pause_lock:
+            owned = {person: self.db.state(f"mute_{person}") for person in self.cfg.people}
+            current = now()
+            if (
+                msg.message_id != self.db.state("pause_message")
+                or max(self.db.state("pause_until"), *owned.values()) <= current
+            ):
+                await query.answer("Эта пауза уже закончилась.")
+                return
+            if uid == self.db.state("pause_author"):
+                await query.answer("Снять эту паузу может второй участник.", show_alert=True)
+                return
+            failed = False
+            for person, deadline in owned.items():
+                if deadline <= current:
+                    continue
+                try:
+                    member = await context.bot.get_chat_member(self.cfg.chat, person)
+                    if is_our_mute(member, deadline):
+                        await self.set_mute(context.bot, person, 0)
+                        self.reopen_pause(current, update.update_id)
+                    self.db.state_set(f"mute_{person}", 0)
+                except TelegramError:
+                    failed = True
+            if failed:
+                await query.answer(
+                    "Не удалось проверить снятие мута у обоих. Нажми ещё раз.", show_alert=True
+                )
+                return
+            self.reopen_pause(current, update.update_id)
+            self.db.state_set("pause_message", 0)
+        await query.answer("Пауза закончена.")
+        await query.edit_message_reply_markup(reply_markup=FEEDBACK)
+
+    async def start_pause(self, msg, bot, latest, cue, update_id):
+        async with self.pause_lock:
+            current = now()
+            stamp = latest.get("edited_at") or latest["stamp"]
+            if current - stamp > 120 or not self.db.is_current(latest):
+                return False
+            deadline = self.db.state("pause_until")
+            released = self.db.state("release_update")
+            if released:
+                # Callback queries have no Telegram timestamp. Within the freshness window,
+                # update order also distinguishes a new message in the same second as a release.
+                if current - deadline < 180 and update_id <= released:
+                    return False
+            elif min(current, stamp) < deadline:
+                # A new message after our announcement can reveal a missed permissions update.
+                # Edits and queued messages from before the mute are not evidence of an unmute.
+                announcement = self.db.state("pause_message")
+                uid = msg.from_user.id
+                if (
+                    current >= deadline
+                    or latest.get("edited_at") is not None
+                    or not announcement
+                    or msg.message_id <= announcement
+                    or self.db.state(f"mute_{uid}") != deadline
+                ):
+                    return False
+                try:
+                    member = await bot.get_chat_member(self.cfg.chat, uid)
+                except TelegramError:
+                    return False
+                if not can_speak(member) or not self.db.is_current(latest):
+                    return False
+                self.db.state_set(f"mute_{uid}", 0)
+            pause_until = current + self.cfg.pause * 60
+            self.db.set_states(
+                pause_until=pause_until,
+                pause_message=0,
+                pause_author=msg.from_user.id,
+                pause_trigger_update=update_id,
+                release_update=0,
+            )
+            state = await self.mute_pair(bot, msg.chat.type, pause_until)
+            hard = any(self.db.state(f"mute_{uid}") > current for uid in self.cfg.people)
+            button = InlineKeyboardButton(
+                "Снять мут с обоих" if hard else "Завершить паузу", callback_data="pause:release"
+            )
+            keyboard = InlineKeyboardMarkup([*FEEDBACK.inline_keyboard, [button]])
+            announcement = await msg.reply_text(
+                f"⏸ {state} на {self.cfg.pause} мин.", reply_markup=keyboard
+            )
+            self.db.record_pause(announcement.message_id, cue)
+            self.db.state_set("pause_message", announcement.message_id)
+            return True
 
     async def message(self, update, context, *, dispatch=False):
         actor = self.actor(update)
@@ -299,13 +447,13 @@ class PairBot:
             elif parent.from_user.id == context.bot.id:
                 reply_to = {"actor": "bot"}
         received = time.monotonic()
-        job = self.analyze(msg, context.bot, recent, reply_to, received)
+        job = self.analyze(msg, context.bot, recent, reply_to, received, update.update_id)
         if dispatch:
             context.application.create_task(job, update=update)
         else:
             await job
 
-    async def analyze(self, msg, bot, recent, reply_to, received):
+    async def analyze(self, msg, bot, recent, reply_to, received, update_id):
         latest = recent[-1]
         stamp = latest.get("edited_at") or latest["stamp"]
         stage = "screen"
@@ -328,7 +476,7 @@ class PairBot:
             if not self.db.is_current(latest):
                 return
             stage = "telegram"
-            paused = cue and await self.start_pause(msg, bot, stamp, cue)
+            paused = cue and await self.start_pause(msg, bot, latest, cue, update_id)
             if paused:
                 LOG.info(
                     "Pause event=%d total_age_s=%d queue_ms=%.0f model_ms=%.0f telegram_ms=%.0f",
@@ -472,4 +620,8 @@ def main():
     )
     app.add_error_handler(handlers.error)
     app.add_handler(CallbackQueryHandler(handlers.feedback, pattern=r"^pause:(yes|no)$"))
-    app.run_polling(allowed_updates=["message", "edited_message", "callback_query"])
+    app.add_handler(CallbackQueryHandler(handlers.release, pattern=r"^pause:release$"))
+    app.add_handler(
+        ChatMemberHandler(handlers.member_changed, ChatMemberHandler.CHAT_MEMBER, chat_id=cfg.chat)
+    )
+    app.run_polling(allowed_updates=["message", "edited_message", "callback_query", "chat_member"])

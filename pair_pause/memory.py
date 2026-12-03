@@ -58,8 +58,11 @@ class Memory:
         return row[0] if row else 0
 
     def state_set(self, name, value):
+        self.set_states(**{name: value})
+
+    def set_states(self, **values):
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (name, value))
+            self.db.executemany("INSERT OR REPLACE INTO state VALUES (?,?)", values.items())
 
     def prune(self, now):
         with self.db:

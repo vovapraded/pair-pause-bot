@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import httpx
+from telegram import ChatPermissions, Update
 from telegram.error import BadRequest
 
 from pair_pause.analysis import AI, InvalidAnswer, advice_key, agreements, journal_notes, read_advice
@@ -47,9 +48,10 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.bot = AsyncMock()
         self.bot.id = 99
         self.bot.username = "test_pair_bot"
-        self.bot.get_chat_member.side_effect = lambda chat, uid: (
-            NS(status="administrator", can_restrict_members=True) if uid == 99 else NS(status="member")
-        )
+        self.members = {uid: NS(status="member", user=NS(id=uid)) for uid in self.cfg.people}
+        self.members[99] = NS(status="administrator", can_restrict_members=True)
+        self.bot.get_chat_member.side_effect = lambda chat, uid: self.members[uid]
+        self.bot.restrict_chat_member.side_effect = self.restrict
         self.ctx = NS(bot=self.bot)
         self.clock = patch("pair_pause.bot.now", return_value=STAMP)
         self.clock.start()
@@ -67,7 +69,45 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             date=datetime.fromtimestamp(STAMP, UTC),
             reply_text=AsyncMock(return_value=NS(message_id=mid + 1000)),
         )
-        return NS(message=msg)
+        return NS(message=msg, update_id=mid)
+
+    def restrict(self, chat, uid, permissions, until_date=None, **kwargs):
+        member = NS(status="member", user=NS(id=uid))
+        if not permissions.can_send_messages:
+            member = NS(
+                status="restricted",
+                until_date=until_date,
+                can_send_messages=False,
+                is_member=True,
+                user=NS(id=uid),
+            )
+        self.members[uid] = member
+        return True
+
+    def manual_release(self, uid, update_id, stamp=STAMP, by=50):
+        old = self.members[uid]
+        new = self.members[uid] = NS(status="member", user=NS(id=uid))
+        return NS(
+            update_id=update_id,
+            chat_member=NS(
+                chat=NS(id=self.cfg.chat),
+                date=datetime.fromtimestamp(stamp, UTC),
+                old_chat_member=old,
+                new_chat_member=new,
+                from_user=NS(id=by),
+            ),
+        )
+
+    def release_button(self, uid, update_id, announcement=1002, chat=None):
+        return NS(
+            update_id=update_id,
+            callback_query=NS(
+                from_user=NS(id=uid),
+                message=NS(message_id=announcement, chat=NS(id=chat or self.cfg.chat)),
+                answer=AsyncMock(),
+                edit_message_reply_markup=AsyncMock(),
+            ),
+        )
 
     async def conversation(self, tips, items=None):
         await self.app.message(self.update(1, 20, "Первое сообщение"), self.ctx)
@@ -123,7 +163,11 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         def member(chat, uid):
             if uid == 99:
                 return NS(can_restrict_members=True)
-            return NS(status="restricted", until_date=deadline) if deadline else NS(status="member")
+            return (
+                NS(status="restricted", can_send_messages=False, until_date=deadline)
+                if deadline
+                else NS(status="member")
+            )
 
         self.bot.restrict_chat_member.side_effect = restrict
         self.bot.get_chat_member.side_effect = member
@@ -326,7 +370,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.app.journal.entries()[0]["body"], "Купить билеты")
         message = self.update(1, 20, "Уточняю про билеты.").message
         message.edit_date = datetime.fromtimestamp(STAMP + 1, UTC)
-        update = NS(message=None, edited_message=message)
+        update = NS(message=None, edited_message=message, update_id=4)
         await self.app.message(update, self.ctx)
         await self.app.message(update, self.ctx)
         self.assertEqual(self.ai.screen.await_args.args[0]["text"], message.text)
@@ -336,6 +380,149 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
         self.assertEqual(self.mem.state("pause_until"), deadline)
         message.reply_text.assert_not_awaited()
+
+    async def test_manual_unmute_rearms_for_new_update_in_same_second_after_restart(self):
+        await self.conversation(None)
+        old_event = self.manual_release(20, 10)
+        fresh_db = Memory(self.cfg.path, self.cfg.chat)
+        self.addCleanup(fresh_db.db.close)
+        bot = PairBot(self.cfg, fresh_db, self.ai)
+        await bot.member_changed(old_event, self.ctx)
+        self.assertEqual(self.mem.state("pause_until"), STAMP)
+        await bot.message(self.update(8, 30, "Предыдущая реплика"), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+        self.ai.screen.return_value = None, False
+        await bot.message(self.update(11, 20, "Спокойное сообщение"), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+        self.ai.screen.return_value = "Новый выпад", False
+        await bot.message(self.update(12, 20, "Новый выпад"), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 4)
+        await bot.member_changed(old_event, self.ctx)
+        self.assertEqual(self.mem.state("pause_until"), STAMP + 300)
+        self.assertTrue(all(self.members[uid].status == "restricted" for uid in self.cfg.people))
+
+    async def test_missing_membership_update_is_reconciled_on_new_attack(self):
+        await self.conversation(None)
+        self.manual_release(30, 2000)
+        # Both messages were sent during the old window, only the second follows its announcement.
+        await self.app.message(self.update(3, 30, "Запоздалая проверка"), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+        with patch("pair_pause.bot.now", return_value=STAMP + 60):
+            attack = self.update(1005, 30, "Ещё выпад")
+            attack.message.date = datetime.fromtimestamp(STAMP + 60, UTC)
+            await self.app.message(attack, self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 4)
+        for uid in self.cfg.people:
+            self.assertEqual(int(self.members[uid].until_date.timestamp()), STAMP + 360)
+
+    async def test_inflight_decision_ignores_attack_before_telegram_release_event(self):
+        await self.conversation(None)
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def screen(*args):
+            started.set()
+            await finish.wait()
+            return "Выпад", False
+
+        self.ai.screen.side_effect = screen
+        job = asyncio.create_task(self.app.message(self.update(3, 30, "Выпад"), self.ctx))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            self.manual_release(20, 4)
+            user = {"id": 20, "is_bot": False, "first_name": "A"}
+            restricted = {
+                "status": "restricted",
+                "user": user,
+                "is_member": True,
+                "until_date": STAMP + 300,
+                **ChatPermissions.no_permissions().to_dict(),
+            }
+            event = Update.de_json(
+                {
+                    "update_id": 4,
+                    "chat_member": {
+                        "chat": {"id": self.cfg.chat, "type": "supergroup"},
+                        "from": {"id": 50, "is_bot": False, "first_name": "Admin"},
+                        "date": STAMP,
+                        "old_chat_member": restricted,
+                        "new_chat_member": {"status": "member", "user": user},
+                    },
+                },
+                None,
+            )
+            await self.app.member_changed(event, self.ctx)
+        finally:
+            finish.set()
+            await job
+        self.assertEqual(self.mem.state("release_update"), 4)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+
+    async def test_release_button_is_bound_to_current_pause_and_other_participant(self):
+        calls = await self.conversation(None)
+        button = calls[0].kwargs["reply_markup"].inline_keyboard[1][0]
+        self.assertEqual((button.text, button.callback_data), ("Снять мут с обоих", "pause:release"))
+        for uid, mid, chat in ((30, 1002, None), (40, 1002, None), (20, 1001, None), (20, 1002, -321)):
+            update = self.release_button(uid, 10, mid, chat)
+            await self.app.release(update, self.ctx)
+            update.callback_query.answer.assert_awaited_once()
+            self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+        allowed = self.release_button(20, 11)
+        await self.app.release(allowed, self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 4)
+        self.assertTrue(all(self.members[uid].status == "member" for uid in self.cfg.people))
+        keyboard = allowed.callback_query.edit_message_reply_markup.await_args.kwargs["reply_markup"]
+        self.assertEqual(
+            [b.callback_data for row in keyboard.inline_keyboard for b in row], ["pause:yes", "pause:no"]
+        )
+        await self.app.message(self.update(9, 20, "Старый выпад"), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 4)
+        await self.app.message(self.update(12, 20, "Новый выпад"), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 6)
+        for uid, mid in ((20, 1012), (30, 1002)):
+            await self.app.release(self.release_button(uid, 14, mid), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 6)
+        await self.app.release(self.release_button(30, 15, 1012), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 8)
+
+    async def test_unrelated_or_bot_member_update_does_not_cancel_pause(self):
+        await self.conversation(None)
+        event = self.manual_release(20, 15, by=self.bot.id)
+        await self.app.member_changed(event, self.ctx)
+        event.chat_member.from_user = NS(id=50)
+        event.chat_member.old_chat_member.until_date = datetime.fromtimestamp(STAMP + 800, UTC)
+        await self.app.member_changed(event, self.ctx)
+        self.assertEqual(self.mem.state("pause_until"), STAMP + 300)
+        self.assertEqual(self.mem.state("release_update"), 0)
+
+    async def test_button_preserves_external_mute_and_retries_partial_failure(self):
+        await self.conversation(None)
+
+        def restrict(chat, uid, permissions, **kwargs):
+            if uid == 30:
+                raise BadRequest("failed")
+            return self.restrict(chat, uid, permissions, **kwargs)
+
+        self.bot.restrict_chat_member.side_effect = restrict
+        click = self.release_button(20, 10)
+        await self.app.release(click, self.ctx)
+        click.callback_query.edit_message_reply_markup.assert_not_awaited()
+        self.assertEqual(self.members[20].status, "member")
+        self.assertEqual(self.members[30].status, "restricted")
+        self.assertEqual(self.mem.state("pause_message"), 1002)
+        # A moderator replaced the remaining restriction with their own before the retry.
+        self.members[30].until_date = datetime.fromtimestamp(STAMP + 800, UTC)
+        await self.app.release(self.release_button(20, 11), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 4)
+        self.assertEqual(self.members[30].status, "restricted")
+        self.assertEqual(self.mem.state("pause_message"), 0)
+
+    async def test_voluntary_pause_can_be_ended_by_recipient(self):
+        self.members[20].status = "creator"
+        calls = await self.conversation(None)
+        self.assertEqual(calls[0].kwargs["reply_markup"].inline_keyboard[1][0].text, "Завершить паузу")
+        await self.app.release(self.release_button(20, 10), self.ctx)
+        self.assertEqual(self.mem.state("release_update"), 10)
+        self.bot.restrict_chat_member.assert_not_awaited()
 
     async def test_unanswered_messages_can_trigger_pause_and_restart_at_deadline(self):
         for mid in (1, 2):
@@ -408,7 +595,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         try:
             edit = self.update(1, 20, "Исправленная версия").message
             edit.edit_date = datetime.fromtimestamp(STAMP + 1, UTC)
-            await self.app.message(NS(message=None, edited_message=edit), self.ctx)
+            await self.app.message(NS(message=None, edited_message=edit, update_id=2), self.ctx)
         finally:
             release.set()
             await job
