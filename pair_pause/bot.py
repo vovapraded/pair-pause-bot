@@ -9,7 +9,7 @@ from telegram import BotCommandScopeChat, ChatPermissions
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
-from .analysis import AI, InvalidAnswer
+from .analysis import AI, InvalidAnswer, advice_key
 from .config import Config
 from .memory import Memory, ai_rows
 from .quota import DailyQuotaExceeded, Quota, utc_day
@@ -50,7 +50,7 @@ class PairBot:
         self.backoff_until = 0
 
     def actor(self, update):
-        m = update.message
+        m = update.message or update.edited_message
         if not m or m.chat_id != self.cfg.chat or not m.from_user or m.from_user.is_bot or m.sender_chat:
             return None
         return self.cfg.author(m.from_user.id)
@@ -162,24 +162,44 @@ class PairBot:
         actor = self.actor(update)
         if not actor:
             return
-        msg = update.message
+        msg = update.message or update.edited_message
+        edited = update.message is None
         body = msg.text or msg.caption
+        if edited and (not body or body.startswith("/")):
+            self.db.remove_recent(msg.message_id, actor)
+            return
         if not body:
             return
         stamp = int(msg.date.timestamp())
-        if not self.db.add_message(msg.message_id, actor, stamp, body, now()):
+        changed = int(msg.edit_date.timestamp()) if edited else None
+        if not self.db.add_message(msg.message_id, actor, stamp, body, now(), edited_at=changed):
             return
         recent = self.db.window()
+        if edited:
+            recent.sort(key=lambda m: m["id"] == msg.message_id)
         if len({m["actor"] for m in recent}) < 2 or now() < self.backoff_until:
             return
         try:
             flags = await self.ai.screen(ai_rows(recent[-6:], self.cfg.zone, length=320))
             if not any(flags.values()):
                 return
-            today = datetime.fromtimestamp(stamp, self.cfg.zone).date().isoformat()
-            advice, items = await self.ai.review(
-                ai_rows(recent, self.cfg.zone), self.db.applicable(recent, today)
-            )
+            today = datetime.fromtimestamp(changed or stamp, self.cfg.zone).date().isoformat()
+            dialogue = ai_rows(recent, self.cfg.zone)
+            memory = self.db.applicable(recent, today)
+            should_pause, items = await self.ai.review(dialogue, memory)
+            if not edited:
+                store_findings(self.db, items, recent, self.cfg.zone)
+            if (
+                not flags["tension"]
+                or not should_pause
+                or now() - (changed or stamp) > 120
+                or self.db.state("next_pause") > now()
+            ):
+                return
+            self.db.state_set("next_pause", now() + (self.cfg.pause + 5) * 60)
+            state = await self.mute_pair(context.bot, msg.chat.type)
+            await msg.reply_text(f"⏸ {state} на {self.cfg.pause} мин.")
+            advice = await self.ai.guide(dialogue, memory, self.db.previous_advice())
         except DailyQuotaExceeded:
             self.db.state_set("quota_empty", utc_day().toordinal())
             await self.quota.notify(context.bot)
@@ -190,26 +210,17 @@ class PairBot:
                 self.backoff_until = now() + 60
             LOG.warning("Analysis skipped (%s)", type(exc).__name__)
             return
-        store_findings(self.db, items, recent, self.cfg.zone)
-        if (
-            not flags["tension"]
-            or not any(advice)
-            or now() - stamp > 120
-            or self.db.state("next_pause") > now()
-        ):
+        if advice is None or now() - (changed or stamp) > 120:
             return
-        self.db.state_set("next_pause", now() + (self.cfg.pause + 5) * 60)
-        state = await self.mute_pair(context.bot, msg.chat.type)
         common, a, b = advice
-        header = f"⏸ {state} на {self.cfg.pause} мин."
         if common:
-            await msg.reply_text(header + "\n\n" + common)
+            await msg.reply_text(common)
         else:
-            await msg.reply_text(header)
             for label, tip in zip(self.cfg.names, (a, b), strict=True):
                 await msg.reply_text(
                     f"{html.escape(label)}\n<tg-spoiler>{html.escape(tip)}</tg-spoiler>", parse_mode="HTML"
                 )
+        self.db.remember_advice([advice_key(tip) for tip in advice if tip])
 
     async def error(self, update, context):
         LOG.error("Telegram update failed (%s)", type(context.error).__name__)
@@ -264,16 +275,23 @@ def main():
         .post_shutdown(stop)
         .build()
     )
-    target = filters.Chat(cfg.chat) & filters.User(cfg.people) & filters.UpdateType.MESSAGE
+    target = filters.Chat(cfg.chat) & filters.User(cfg.people)
     app.add_handler(
         CommandHandler(
             ["start", "help", "today", "agreements", "remember", "forget", "quota"],
             handlers.command,
-            filters=target,
+            filters=target & filters.UpdateType.MESSAGE,
         )
     )
     app.add_handler(
-        MessageHandler(target & ~filters.COMMAND & (filters.TEXT | filters.CAPTION), handlers.message)
+        MessageHandler(
+            target
+            & (
+                (filters.UpdateType.MESSAGE & ~filters.COMMAND & (filters.TEXT | filters.CAPTION))
+                | filters.UpdateType.EDITED_MESSAGE
+            ),
+            handlers.message,
+        )
     )
     app.add_error_handler(handlers.error)
-    app.run_polling(allowed_updates=["message"])
+    app.run_polling(allowed_updates=["message", "edited_message"])

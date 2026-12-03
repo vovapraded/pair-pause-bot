@@ -28,9 +28,13 @@ class Memory:
                 id INTEGER PRIMARY KEY, text TEXT NOT NULL, day TEXT, recorded TEXT NOT NULL,
                 proof TEXT UNIQUE, fingerprint TEXT NOT NULL UNIQUE, removed INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS delivered_advice (
+                id INTEGER PRIMARY KEY, fingerprints TEXT NOT NULL);
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            if "edited_at" not in {r["name"] for r in self.db.execute("PRAGMA table_info(recent)")}:
+                self.db.execute("ALTER TABLE recent ADD COLUMN edited_at INTEGER")
             self.db.execute(
                 "INSERT INTO instance SELECT ? WHERE NOT EXISTS (SELECT 1 FROM instance)", (group,)
             )
@@ -49,22 +53,60 @@ class Memory:
 
     def prune(self, now):
         with self.db:
-            self.db.execute("DELETE FROM recent WHERE stamp < ?", (now - WINDOW_SECONDS,))
+            self.db.execute(
+                "DELETE FROM recent WHERE COALESCE(edited_at,stamp) < ?", (now - WINDOW_SECONDS,)
+            )
 
-    def add_message(self, mid, actor, stamp, body, now):
+    def add_message(self, mid, actor, stamp, body, now, *, edited_at=None):
         self.prune(now)
-        if stamp < now - WINDOW_SECONDS or mid <= self.state("last_live"):
+        if (edited_at or stamp) < now - WINDOW_SECONDS:
             return False
         with self.db:
-            self.db.execute("INSERT INTO recent VALUES (?,?,?,?)", (mid, actor, stamp, body[:1600]))
-            self.db.execute("INSERT OR REPLACE INTO state VALUES ('last_live',?)", (mid,))
+            if edited_at is None:
+                if mid <= self.state("last_live"):
+                    return False
+                self.db.execute("INSERT OR REPLACE INTO state VALUES ('last_live',?)", (mid,))
+                result = self.db.execute(
+                    "INSERT OR IGNORE INTO recent(id,actor,stamp,text) VALUES (?,?,?,?)",
+                    (mid, actor, stamp, body[:1600]),
+                )
+            else:
+                result = self.db.execute(
+                    """INSERT INTO recent(id,actor,stamp,text,edited_at) VALUES (?,?,?,?,?)
+                       ON CONFLICT(id) DO UPDATE SET text=excluded.text, edited_at=excluded.edited_at
+                       WHERE recent.actor=excluded.actor AND recent.text!=excluded.text
+                         AND COALESCE(recent.edited_at,recent.stamp)<=excluded.edited_at""",
+                    (mid, actor, stamp, body[:1600], edited_at),
+                )
             self.db.execute(
-                "DELETE FROM recent WHERE id NOT IN (SELECT id FROM recent ORDER BY id DESC LIMIT 16)"
+                """DELETE FROM recent WHERE id NOT IN
+                   (SELECT id FROM recent ORDER BY COALESCE(edited_at,stamp) DESC,id DESC LIMIT 16)"""
             )
-        return True
+        return result.rowcount == 1
 
     def window(self):
-        return [dict(row) for row in self.db.execute("SELECT * FROM recent ORDER BY id")]
+        return [
+            dict(row)
+            for row in self.db.execute("SELECT * FROM recent ORDER BY COALESCE(edited_at,stamp),id")
+        ]
+
+    def remove_recent(self, mid, actor):
+        with self.db:
+            self.db.execute("DELETE FROM recent WHERE id=? AND actor=?", (mid, actor))
+
+    def previous_advice(self):
+        return {
+            key
+            for row in self.db.execute("SELECT fingerprints FROM delivered_advice")
+            for key in json.loads(row[0])
+        }
+
+    def remember_advice(self, keys):
+        with self.db:
+            self.db.execute("INSERT INTO delivered_advice(fingerprints) VALUES (?)", (json.dumps(keys),))
+            self.db.execute(
+                "DELETE FROM delivered_advice WHERE id NOT IN (SELECT id FROM delivered_advice ORDER BY id DESC LIMIT 4)"
+            )
 
     def remember(self, text, day, recorded, evidence):
         normalized = " ".join(text.casefold().split())
@@ -116,6 +158,11 @@ def ai_rows(messages, zone, *, length=550):
             "actor": m["actor"],
             "time": datetime.fromtimestamp(m["stamp"], zone).isoformat(timespec="minutes"),
             "text": m["text"][:length],
+            **(
+                {"edited_at": datetime.fromtimestamp(m["edited_at"], zone).isoformat(timespec="minutes")}
+                if m.get("edited_at")
+                else {}
+            ),
         }
         for m in messages
     ]

@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from telegram.error import BadRequest
 
-from pair_pause.analysis import AI, InvalidAnswer, agreements
+from pair_pause.analysis import AI, InvalidAnswer, advice_key, agreements
 from pair_pause.bot import PairBot
 from pair_pause.config import Config
 from pair_pause.import_history import ingest, read_export
@@ -67,7 +67,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def conversation(self, tips, items=None):
         self.ai.screen.return_value = {"tension": True, "agreement": False}
-        self.ai.review.return_value = tips, items or []
+        self.ai.review.return_value = True, items or []
+        self.ai.guide.return_value = tips
         await self.app.message(self.update(1, 20, "Первое сообщение"), self.ctx)
         msg = self.update(2, 30, "Второе сообщение")
         await self.app.message(msg, self.ctx)
@@ -85,10 +86,21 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_shared_advice_and_owner_fallback(self):
         self.bot.get_chat_member.side_effect = [NS(can_restrict_members=True), NS(status="creator")]
         calls = await self.conversation(("Выберите время разговора.", None, None))
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
         self.assertIn("добровольную", calls[0].args[0])
-        self.assertNotIn("spoiler", calls[0].args[0])
+        self.assertEqual(calls[1].args[0], "Выберите время разговора.")
         self.bot.restrict_chat_member.assert_not_awaited()
+
+    async def test_confirmed_pause_starts_before_guidance_even_if_provider_fails(self):
+        async def fail(*args):
+            self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+            raise httpx.ReadTimeout("test")
+
+        self.ai.guide.side_effect = fail
+        calls = await self.conversation(None)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("на 5 мин.", calls[0].args[0])
+        self.assertGreater(self.mem.state("next_pause"), STAMP)
 
     async def test_failure_on_second_restriction_releases_first(self):
         deadline = None
@@ -141,7 +153,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await self.app.message(self.update(2, 30, "Ответ"), self.ctx)
         self.ai.screen.side_effect = None
         self.ai.screen.return_value = {"tension": True, "agreement": False}
-        self.ai.review.return_value = (("Совет", None, None), [])
+        self.ai.review.return_value = True, []
         msg = self.update(3, 30, "Давнее")
         msg.message.date = datetime.fromtimestamp(STAMP - 121, UTC)
         await self.app.message(msg, self.ctx)
@@ -163,15 +175,73 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             Memory(self.cfg.path, -555)
 
-    async def test_advice_survives_omitted_agreements(self):
+    async def test_pause_survives_omitted_agreements(self):
         ai = AI(None, self.cfg)
-        ai.call = AsyncMock(return_value={
-            "pause": True, "common": "Сделайте паузу.", "A": "", "B": "",
-            "agreements_on_record": ["Старое решение"],
-        })
-        tips, new_items = await ai.review([{"id": 1}], ["Старое решение"])
-        self.assertEqual(tips, ("Сделайте паузу.", None, None))
+        ai.call = AsyncMock(
+            return_value={
+                "pause": True,
+                "common": "Сделайте паузу.",
+                "A": "",
+                "B": "",
+                "agreements_on_record": ["Старое решение"],
+            }
+        )
+        should_pause, new_items = await ai.review([{"id": 1}], ["Старое решение"])
+        self.assertTrue(should_pause)
         self.assertEqual(new_items, [])
+
+    async def test_messages_and_edits_during_pause_are_analyzed_without_extending_mute(self):
+        await self.conversation(("Выберите время разговора.", None, None))
+        deadline = self.mem.state("next_pause")
+        self.ai.review.return_value = True, [("Купить билеты", None, [2, 3])]
+        await self.app.message(self.update(3, 20, "Да, купим билеты."), self.ctx)
+        self.assertEqual(self.mem.list()[0]["text"], "Купить билеты")
+        message = self.update(1, 20, "Уточняю про билеты.").message
+        message.edit_date = datetime.fromtimestamp(STAMP + 1, UTC)
+        update = NS(message=None, edited_message=message)
+        await self.app.message(update, self.ctx)
+        await self.app.message(update, self.ctx)
+        self.assertEqual(self.ai.screen.await_args.args[0][-1]["text"], message.text)
+        self.assertIn("edited_at", self.ai.screen.await_args.args[0][-1])
+        self.assertEqual(self.ai.screen.await_count, 3)
+        self.assertEqual(self.ai.guide.await_count, 1)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+        self.assertEqual(self.mem.state("next_pause"), deadline)
+        message.reply_text.assert_not_awaited()
+
+    async def test_generic_and_repeated_guidance_retried_or_suppressed(self):
+        ai = AI(None, self.cfg)
+        generic = {
+            "anchorA": "билеты",
+            "anchorB": "время отправления",
+            "common": "Сделайте перерыв в обсуждении технических деталей. Дайте друг другу время остыть перед продолжением разговора.",
+        }
+        specific = {
+            "anchorA": "билеты",
+            "anchorB": "время отправления",
+            "common": "",
+            "A": "Уточни, на какой поезд нужны билеты.",
+            "B": "Проверь время отправления до покупки.",
+        }
+        messages = [
+            {"id": 1, "actor": "A", "text": "Кто купит билеты на поезд?"},
+            {"id": 2, "actor": "B", "text": "Проверю время отправления."},
+        ]
+        ai.call = AsyncMock(side_effect=[generic, specific])
+        self.assertEqual(await ai.guide(messages, [], set()), (None, specific["A"], specific["B"]))
+        ai.call = AsyncMock(side_effect=[specific, {**specific, "anchorA": "время отправления"}])
+        self.assertIsNone(await ai.guide(messages, [], {advice_key(specific["A"])}))
+        self.assertEqual(ai.call.await_count, 2)
+
+    def test_edit_can_refresh_old_message_without_advancing_live_cursor(self):
+        self.mem.add_message(9, "A", STAMP, "Новое", STAMP)
+        self.assertTrue(self.mem.add_message(4, "B", STAMP - 86400, "Уточнение", STAMP, edited_at=STAMP))
+        self.assertFalse(
+            self.mem.add_message(4, "B", STAMP - 86400, "Устаревшее", STAMP, edited_at=STAMP - 1)
+        )
+        self.assertEqual(self.mem.state("last_live"), 9)
+        self.mem.remove_recent(4, "B")
+        self.assertEqual([m["id"] for m in self.mem.window()], [9])
 
     async def test_ai_input_and_malformed_output(self):
         def reply(req):
