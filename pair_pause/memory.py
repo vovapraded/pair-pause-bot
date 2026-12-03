@@ -115,6 +115,15 @@ class Memory:
             for row in self.db.execute("SELECT * FROM recent ORDER BY COALESCE(edited_at,stamp),id")
         ]
 
+    def is_current(self, row):
+        return (
+            self.db.execute(
+                "SELECT 1 FROM recent WHERE id=? AND edited_at IS ? AND text=?",
+                (row["id"], row.get("edited_at"), row["text"]),
+            ).fetchone()
+            is not None
+        )
+
     def remove_recent(self, mid, actor):
         with self.db:
             self.db.execute("DELETE FROM recent WHERE id=? AND actor=?", (mid, actor))

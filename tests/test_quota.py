@@ -131,5 +131,5 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rejects_daily_quota(res), daily)
             self.client.post.return_value = res
             with self.assertRaises(httpx.HTTPStatusError) as ctx:
-                await AI(self.client, self.cfg).screen([])
+                await AI(self.client, self.cfg).screen({"text": "test"}, [], [])
             self.assertEqual(isinstance(ctx.exception, DailyQuotaExceeded), daily)

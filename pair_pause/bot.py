@@ -4,6 +4,7 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
+from functools import partial
 
 import httpx
 from telegram import (
@@ -54,6 +55,9 @@ class PairBot:
         self.journal = Journal(db)
         self.quota = Quota(ai.client, cfg, db)
         self.backoff_until = 0
+        self.screen_slots = asyncio.Semaphore(3)
+        self.followup_slots = asyncio.Semaphore(2)
+        self.memory_locks = {actor: asyncio.Lock() for actor in ("A", "B")}
 
     def actor(self, update):
         m = update.message or update.edited_message
@@ -91,13 +95,11 @@ class PairBot:
         if chat_type != "supergroup":
             return soft
         try:
-            me = await bot.get_chat_member(cfg.chat, bot.id)
-            if not getattr(me, "can_restrict_members", False):
+            me, *members = await asyncio.gather(
+                *(bot.get_chat_member(cfg.chat, uid) for uid in (bot.id, *cfg.people))
+            )
+            if not getattr(me, "can_restrict_members", False) or any(m.status != "member" for m in members):
                 return soft
-            for uid in cfg.people:
-                status = (await bot.get_chat_member(cfg.chat, uid)).status
-                if status != "member":
-                    return soft
         except TelegramError:
             return soft
         until = datetime.fromtimestamp(pause_until, timezone.utc)
@@ -137,6 +139,10 @@ class PairBot:
         return "Ставлю чат на паузу"
 
     async def memory_dialog(self, msg, bot, actor, request, prior):
+        async with self.memory_locks[actor]:
+            await self._memory_dialog(msg, bot, actor, request, prior)
+
+    async def _memory_dialog(self, msg, bot, actor, request, prior):
         watermark = "memory_request_" + actor
         if msg.message_id <= self.db.state(watermark):
             return
@@ -235,25 +241,10 @@ class PairBot:
         saved = self.db.vote(msg.message_id, actor, query.data == "pause:yes")
         await query.answer("Оценка учтена. Её можно изменить." if saved else "Эта оценка уже недоступна.")
 
-    async def start_pause(self, msg, bot, stamp, recent):
+    async def start_pause(self, msg, bot, stamp, cue):
         current = now()
+        # Claim before the first await: concurrent decisions must share a single pause.
         if current - stamp > 120 or min(current, stamp) < self.db.state("pause_until"):
-            return False
-        by_time = [
-            row
-            for row in recent
-            if row["id"] != msg.message_id and 0 <= stamp - (row.get("edited_at") or row["stamp"]) <= 180
-        ]
-        latest = next((row for row in recent if row["id"] == msg.message_id), None)
-        if latest is None:
-            return False
-        cue = await self.ai.pause_cue(
-            ai_rows([latest], self.cfg.zone)[0],
-            ai_rows(by_time[-4:], self.cfg.zone),
-            self.db.feedback_examples(latest["text"]),
-        )
-        current = now()
-        if not cue or current - stamp > 120:
             return False
         pause_until = current + self.cfg.pause * 60
         self.db.state_set("pause_until", pause_until)
@@ -262,7 +253,7 @@ class PairBot:
         self.db.record_pause(announcement.message_id, cue)
         return True
 
-    async def message(self, update, context):
+    async def message(self, update, context, *, dispatch=False):
         actor = self.actor(update)
         if not actor:
             return
@@ -282,57 +273,113 @@ class PairBot:
             if edited:
                 self.db.remove_recent(msg.message_id, actor)
             else:
-                await self.memory_dialog(msg, context.bot, actor, address[2] if directed else body, prior)
+                dialog = self.memory_dialog(
+                    msg, context.bot, actor, address[2] if directed else body, prior
+                )
+                if dispatch:
+                    context.application.create_task(dialog, update=update)
+                else:
+                    await dialog
             return
         stamp = int(msg.date.timestamp())
         changed = int(msg.edit_date.timestamp()) if edited else None
         if not self.db.add_message(msg.message_id, actor, stamp, body, now(), edited_at=changed):
             return
         recent = self.db.window()
-        if edited:
-            recent.sort(key=lambda m: m["id"] == msg.message_id)
-        if now() < self.backoff_until:
+        latest = next((r for r in recent if r["id"] == msg.message_id), None)
+        if latest is None:
             return
+        recent = [r for r in recent if r["id"] != msg.message_id] + [latest]
+        reply_to = None
+        parent = getattr(msg, "reply_to_message", None)
+        if parent and getattr(parent, "from_user", None) and parent.chat_id == self.cfg.chat:
+            author = self.cfg.author(parent.from_user.id)
+            if author and not parent.from_user.is_bot:
+                reply_to = {"actor": author, "text": (parent.text or parent.caption or "")[:320]}
+            elif parent.from_user.id == context.bot.id:
+                reply_to = {"actor": "bot"}
+        received = time.monotonic()
+        job = self.analyze(msg, context.bot, recent, reply_to, received)
+        if dispatch:
+            context.application.create_task(job, update=update)
+        else:
+            await job
+
+    async def analyze(self, msg, bot, recent, reply_to, received):
+        latest = recent[-1]
+        stamp = latest.get("edited_at") or latest["stamp"]
+        stage = "screen"
+        started = received
         try:
-            flags = await self.ai.screen(ai_rows(recent[-6:], self.cfg.zone, length=320))
-            if not any(flags.values()):
+            async with self.screen_slots:
+                started = time.monotonic()
+                if now() < self.backoff_until or not self.db.is_current(latest):
+                    return
+                previous = [
+                    r for r in recent[:-1] if 0 <= stamp - (r.get("edited_at") or r["stamp"]) <= 180
+                ]
+                cue, remember = await self.ai.screen(
+                    ai_rows([latest], self.cfg.zone)[0],
+                    ai_rows(previous[-4:], self.cfg.zone),
+                    self.db.feedback_examples(latest["text"]),
+                    reply_to,
+                )
+            decided = time.monotonic()
+            if not self.db.is_current(latest):
+                return
+            stage = "telegram"
+            paused = cue and await self.start_pause(msg, bot, stamp, cue)
+            if paused:
+                LOG.info(
+                    "Pause event=%d total_age_s=%d queue_ms=%.0f model_ms=%.0f telegram_ms=%.0f",
+                    stamp,
+                    now() - stamp,
+                    (started - received) * 1000,
+                    (decided - started) * 1000,
+                    (time.monotonic() - decided) * 1000,
+                )
+            if not paused and not remember:
                 return
             dialogue = ai_rows(recent, self.cfg.zone)
-            try:
-                memory = self.journal.relevant(dialogue)
-            except OSError as exc:
-                LOG.warning("Journal read failed (%s)", type(exc).__name__)
-                memory = []
-            early = flags.get("early", False)
-            paused = early and await self.start_pause(msg, context.bot, changed or stamp, recent)
-            if not early or flags["agreement"] or flags.get("memory"):
-                should_pause, items, notes = await self.ai.review(dialogue, memory)
-                if not edited and (items or notes):
+            if remember and latest.get("edited_at") is None:
+                stage = "memory"
+                async with self.followup_slots:
+                    items, notes = await self.ai.archive(dialogue, {latest["id"]})
+                if self.db.is_current(latest):
                     try:
                         if items:
                             self.journal.agreements(items, recent, self.cfg.zone)
                         if notes:
                             self.journal.record(notes)
-                        memory = self.journal.relevant(dialogue)
                     except OSError as exc:
                         LOG.warning("Journal update failed (%s)", type(exc).__name__)
-                if not early and flags["tension"] and should_pause:
-                    paused = await self.start_pause(msg, context.bot, changed or stamp, recent)
-            if not paused:
+            if not paused or now() - stamp > 120:
                 return
-            background = {"memory.md": memory}
-            advice = await self.ai.guide(dialogue, background, self.db.previous_advice())
+            stage = "guidance"
+            try:
+                memory = self.journal.relevant(dialogue)
+            except OSError as exc:
+                LOG.warning("Journal read failed (%s)", type(exc).__name__)
+                memory = []
+            async with self.followup_slots:
+                advice = await self.ai.guide(dialogue, {"memory.md": memory}, self.db.previous_advice())
         except DailyQuotaExceeded:
             self.db.state_set("quota_empty", utc_day().toordinal())
-            await self.quota.notify(context.bot)
+            await self.quota.notify(bot)
             self.backoff_until = now() + 60
             return
         except (httpx.HTTPError, InvalidAnswer) as exc:
             if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
                 self.backoff_until = now() + 60
-            LOG.warning("Analysis skipped (%s)", type(exc).__name__)
+            LOG.warning(
+                "Analysis skipped event=%d stage=%s elapsed_ms=%.0f (%s)",
+                stamp,
+                stage,
+                (time.monotonic() - started) * 1000,
+                type(exc).__name__,
+            )
             return
-        if advice is None or now() - (changed or stamp) > 120:
+        if advice is None or now() - stamp > 120 or not self.db.is_current(latest):
             return
         common, a, b = advice
         if common:
@@ -353,6 +400,7 @@ def main():
     # HTTP client request URLs can contain Telegram credentials.
     logging.getLogger("httpx").setLevel(logging.ERROR)
     logging.getLogger("telegram.ext.Updater").setLevel(logging.CRITICAL)
+    LOG.setLevel(logging.INFO)
     cfg = Config.load()
     db = Memory(cfg.path, cfg.chat)
     client = httpx.AsyncClient(timeout=25)
@@ -408,6 +456,7 @@ def main():
         CommandHandler(
             ["start", "help", "memory", "forget", "quota"],
             handlers.command,
+            block=False,
             filters=target & filters.UpdateType.MESSAGE,
         )
     )
@@ -418,7 +467,7 @@ def main():
                 (filters.UpdateType.MESSAGE & ~filters.COMMAND & (filters.TEXT | filters.CAPTION))
                 | filters.UpdateType.EDITED_MESSAGE
             ),
-            handlers.message,
+            partial(handlers.message, dispatch=True),
         )
     )
     app.add_error_handler(handlers.error)
