@@ -16,6 +16,8 @@ class Config:
     ai_key: str
     ai_url: str
     model: str
+    account: str = ""
+    analytics_key: str = ""
 
     @classmethod
     def load(cls, *, telegram: bool = True):
@@ -38,6 +40,8 @@ class Config:
             os.environ["CF_API_TOKEN"],
             f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1/chat/completions",
             "@cf/google/gemma-4-26b-a4b-it",
+            account,
+            os.getenv("CF_ANALYTICS_TOKEN", ""),
         )
 
     def author(self, user_id: int) -> str | None:

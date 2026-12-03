@@ -13,6 +13,7 @@ from .analysis import AI, InvalidAnswer
 from .bot import store_findings
 from .config import Config
 from .memory import Memory, ai_rows
+from .quota import DailyQuotaExceeded, utc_day
 
 BATCH = 14
 OVERLAP = 6
@@ -72,6 +73,9 @@ async def run(path):
         async with httpx.AsyncClient(timeout=45) as client:
             added = await ingest(db, AI(client, cfg), cfg, rows, key)
             print(f"Реплик участников: {len(rows)}. Новых договорённостей: {added}.")
+    except DailyQuotaExceeded:
+        db.state_set("quota_empty", utc_day().toordinal())
+        raise
     finally:
         db.db.close()
 

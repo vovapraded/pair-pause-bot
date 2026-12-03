@@ -15,6 +15,7 @@ from pair_pause.bot import PairBot
 from pair_pause.config import Config
 from pair_pause.import_history import ingest, read_export
 from pair_pause.memory import Memory
+from pair_pause.quota import DailyQuotaExceeded
 
 UTC = timezone.utc
 STAMP = 1_800_000_000
@@ -121,6 +122,18 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await self.app.message(m, self.ctx)
             m.message.reply_text.assert_not_awaited()
         self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+
+    async def test_daily_quota_rejection_notifies_even_if_analytics_lags(self):
+        req = httpx.Request("POST", "https://test.local/chat")
+        res = httpx.Response(429, request=req)
+        self.ai.screen.side_effect = DailyQuotaExceeded("quota", request=req, response=res)
+        await self.app.message(self.update(1, 20, "Начало"), self.ctx)
+        await self.app.message(self.update(2, 30, "Ответ"), self.ctx)
+        self.bot.send_message.assert_awaited_once()
+        self.assertIn("квота Workers AI исчерпана", self.bot.send_message.await_args.kwargs["text"])
+        await self.app.quota.notify(self.bot)
+        self.bot.send_message.assert_awaited_once()
+        self.bot.restrict_chat_member.assert_not_awaited()
 
     async def test_failure_and_stale_dialogue_never_mute(self):
         await self.app.message(self.update(1, 20, "Начало"), self.ctx)

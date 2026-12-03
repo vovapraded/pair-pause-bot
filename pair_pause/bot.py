@@ -5,13 +5,14 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from telegram import ChatPermissions
+from telegram import BotCommandScopeChat, ChatPermissions
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
 from .analysis import AI, InvalidAnswer
 from .config import Config
 from .memory import Memory, ai_rows
+from .quota import DailyQuotaExceeded, Quota, utc_day
 
 LOG = logging.getLogger(__name__)
 HELP = """Я помогаю взять паузу в споре и помню ваши договорённости.
@@ -20,6 +21,7 @@ HELP = """Я помогаю взять паузу в споре и помню в
 /agreements [слово] — записи за всё время, /agreements 2 — вторая страница
 /remember [сегодня|завтра|ГГГГ-ММ-ДД] текст — добавить общую договорённость вручную
 /forget номер — удалить запись
+/quota — остаток бесплатной квоты AI и время обновления
 Свежие реплики для анализа обрабатывает Cloudflare Workers AI."""
 
 
@@ -44,6 +46,7 @@ def store_findings(db, items, messages, zone):
 class PairBot:
     def __init__(self, cfg, db, ai):
         self.cfg, self.db, self.ai = cfg, db, ai
+        self.quota = Quota(ai.client, cfg, db)
         self.backoff_until = 0
 
     def actor(self, update):
@@ -62,6 +65,9 @@ class PairBot:
         local = datetime.now(self.cfg.zone)
         if cmd in ("/help", "/start"):
             answer = HELP
+        elif cmd == "/quota":
+            answer = await self.quota.report()
+            await self.quota.notify(context.bot)
         elif cmd == "/forget":
             removed = arg.isascii() and arg.isdigit() and len(arg) <= 16 and self.db.forget(int(arg))
             answer = "Договорённость удалена." if removed else "Укажи номер записи из /agreements."
@@ -174,6 +180,11 @@ class PairBot:
             advice, items = await self.ai.review(
                 ai_rows(recent, self.cfg.zone), self.db.applicable(recent, today)
             )
+        except DailyQuotaExceeded:
+            self.db.state_set("quota_empty", utc_day().toordinal())
+            await self.quota.notify(context.bot)
+            self.backoff_until = now() + 60
+            return
         except (httpx.HTTPError, InvalidAnswer) as exc:
             if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
                 self.backoff_until = now() + 60
@@ -221,12 +232,27 @@ def main():
 
     async def start(app):
         app.bot_data["prune"] = asyncio.create_task(prune_loop())
+        app.bot_data["quota"] = asyncio.create_task(handlers.quota.monitor(app.bot))
+        try:
+            await app.bot.set_my_commands(
+                [
+                    ("help", "Как работает бот"),
+                    ("today", "Договорённости на сегодня"),
+                    ("agreements", "Найти договорённость"),
+                    ("remember", "Записать договорённость"),
+                    ("forget", "Удалить договорённость"),
+                    ("quota", "Остаток дневной квоты AI"),
+                ],
+                scope=BotCommandScopeChat(cfg.chat),
+            )
+        except TelegramError as exc:
+            LOG.warning("Command menu unavailable (%s)", type(exc).__name__)
 
     async def stop(app):
-        task = app.bot_data.get("prune")
-        if task:
+        tasks = [app.bot_data[k] for k in ("prune", "quota") if k in app.bot_data]
+        for task in tasks:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         await client.aclose()
         db.db.close()
 
@@ -241,7 +267,9 @@ def main():
     target = filters.Chat(cfg.chat) & filters.User(cfg.people) & filters.UpdateType.MESSAGE
     app.add_handler(
         CommandHandler(
-            ["start", "help", "today", "agreements", "remember", "forget"], handlers.command, filters=target
+            ["start", "help", "today", "agreements", "remember", "forget", "quota"],
+            handlers.command,
+            filters=target,
         )
     )
     app.add_handler(
