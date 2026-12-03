@@ -10,7 +10,6 @@ from pathlib import Path
 import httpx
 
 from .analysis import AI, InvalidAnswer
-from .bot import store_findings
 from .config import Config
 from .journal import Journal
 from .memory import Memory, ai_rows
@@ -59,7 +58,7 @@ async def ingest(db, ai, cfg, rows, key):
         batch = rows[max(0, pos - OVERLAP) : pos + BATCH]
         new_ids = {row["id"] for row in rows[pos : pos + BATCH]}
         items, notes = await ai.archive(ai_rows(batch, cfg.zone, length=1100), new_ids)
-        added += store_findings(db, items, batch, cfg.zone)
+        added += journal.agreements(items, batch, cfg.zone)
         if notes:
             journal.record(notes)
         db.state_set(key, min(pos + BATCH, len(rows)))

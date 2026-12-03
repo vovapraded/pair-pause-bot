@@ -1,4 +1,3 @@
-import hashlib
 import json
 import re
 import sqlite3
@@ -25,12 +24,16 @@ class Memory:
             CREATE TABLE IF NOT EXISTS instance (group_id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS recent (
                 id INTEGER PRIMARY KEY, actor TEXT NOT NULL, stamp INTEGER NOT NULL, text TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agreements (
-                id INTEGER PRIMARY KEY, text TEXT NOT NULL, day TEXT, recorded TEXT NOT NULL,
-                proof TEXT UNIQUE, fingerprint TEXT NOT NULL UNIQUE, removed INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS journal_notes (
+                id INTEGER PRIMARY KEY, source TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+                recorded TEXT NOT NULL, actor TEXT NOT NULL, due TEXT, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS delivered_advice (
                 id INTEGER PRIMARY KEY, fingerprints TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS pause_feedback (
+                message_id INTEGER PRIMARY KEY, cue TEXT NOT NULL, vote_a INTEGER, vote_b INTEGER);
+            CREATE TABLE IF NOT EXISTS memory_questions (
+                actor TEXT PRIMARY KEY, message_id INTEGER, expires INTEGER, conversation TEXT);
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -60,8 +63,23 @@ class Memory:
 
     def prune(self, now):
         with self.db:
+            self.db.execute("DELETE FROM memory_questions WHERE expires<?", (now,))
             self.db.execute(
                 "DELETE FROM recent WHERE COALESCE(edited_at,stamp) < ?", (now - WINDOW_SECONDS,)
+            )
+
+    def question(self, actor, message_id, current):
+        row = self.db.execute(
+            "SELECT conversation FROM memory_questions WHERE actor=? AND message_id=? AND expires>=?",
+            (actor, message_id, current),
+        ).fetchone()
+        return json.loads(row[0]) if row else []
+
+    def set_question(self, actor, message_id, current, conversation):
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO memory_questions VALUES (?,?,?,?)",
+                (actor, message_id, current + 1800, json.dumps(conversation, ensure_ascii=False)),
             )
 
     def add_message(self, mid, actor, stamp, body, now, *, edited_at=None):
@@ -108,54 +126,44 @@ class Memory:
             for key in json.loads(row[0])
         }
 
+    def record_pause(self, message_id, cue):
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO pause_feedback(message_id,cue) VALUES (?,?)", (message_id, cue)
+            )
+            self.db.execute("""DELETE FROM pause_feedback WHERE message_id NOT IN
+                            (SELECT message_id FROM pause_feedback ORDER BY message_id DESC LIMIT 100)""")
+
+    def vote(self, message_id, actor, helpful):
+        column = {"A": "vote_a", "B": "vote_b"}[actor]
+        with self.db:
+            return (
+                self.db.execute(
+                    f"UPDATE pause_feedback SET {column}=? WHERE message_id=?", (int(helpful), message_id)
+                ).rowcount
+                == 1
+            )
+
+    def feedback_examples(self, text):
+        rows = self.db.execute("""SELECT cue,vote_a,vote_b FROM pause_feedback
+             WHERE vote_a IS NOT NULL OR vote_b IS NOT NULL ORDER BY message_id DESC""").fetchall()
+        terms = words(text)
+        ranked = sorted(rows, key=lambda row: len(terms & words(row["cue"])), reverse=True)
+        return [
+            {
+                "excerpt": r["cue"],
+                "appropriate": (r["vote_a"], r["vote_b"]).count(1),
+                "unnecessary": (r["vote_a"], r["vote_b"]).count(0),
+            }
+            for r in ranked[:4]
+        ]
+
     def remember_advice(self, keys):
         with self.db:
             self.db.execute("INSERT INTO delivered_advice(fingerprints) VALUES (?)", (json.dumps(keys),))
             self.db.execute(
                 "DELETE FROM delivered_advice WHERE id NOT IN (SELECT id FROM delivered_advice ORDER BY id DESC LIMIT 4)"
             )
-
-    def remember(self, text, day, recorded, evidence):
-        normalized = " ".join(text.casefold().split())
-        fingerprint = hashlib.sha256(json.dumps([day, normalized], ensure_ascii=False).encode()).hexdigest()
-        with self.db:
-            added = self.db.execute(
-                "INSERT OR IGNORE INTO agreements(text,day,recorded,proof,fingerprint) VALUES (?,?,?,?,?)",
-                (text, day, recorded, evidence, fingerprint),
-            )
-        return added.rowcount == 1
-
-    def list(self, query="", day=None, limit=10, *, active_on=None, offset=0):
-        conditions, params = ["removed=0"], []
-        if day:
-            conditions.append("day=?")
-            params.append(day)
-        elif active_on:
-            conditions.append("(day IS NULL OR day=?)")
-            params.append(active_on)
-        sql = "SELECT id,text,day,recorded FROM agreements WHERE " + " AND ".join(conditions)
-        rows = [dict(row) for row in self.db.execute(sql + " ORDER BY recorded DESC,id DESC", params)]
-        if query:
-            wanted = words(query)
-            ranked = [(len(wanted & words(row["text"])), row) for row in rows]
-            ranked.sort(key=lambda hit: hit[0], reverse=True)
-            rows = [row for score, row in ranked if score]
-        return rows[offset : offset + limit]
-
-    def forget(self, number):
-        with self.db:
-            result = self.db.execute(
-                "UPDATE agreements SET removed=1,text='',fingerprint='removed:' || id WHERE id=? AND removed=0",
-                (number,),
-            )
-        return bool(result.rowcount)
-
-    def applicable(self, messages, today):
-        query = " ".join(m["text"] for m in messages[-4:])
-        ranked = self.list(query, active_on=today, limit=4)
-        dated = self.list(day=today, limit=3)
-        recent = self.list(active_on=today, limit=3)
-        return list({m["id"]: m["text"] for m in dated + ranked + recent}.values())[:6]
 
 
 def ai_rows(messages, zone, *, length=550):
