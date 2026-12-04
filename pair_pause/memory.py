@@ -25,6 +25,7 @@ class Memory:
             CREATE TABLE IF NOT EXISTS recent (
                 id INTEGER PRIMARY KEY, actor TEXT NOT NULL, stamp INTEGER NOT NULL, text TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS translation_drafts (id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS delivered_advice (
                 id INTEGER PRIMARY KEY, fingerprints TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pause_feedback (
@@ -68,9 +69,19 @@ class Memory:
                                   SELECT id,actor,stamp,text,edited_at FROM recent""")
                 self.db.execute("INSERT OR REPLACE INTO state VALUES ('history_initialized',1)")
 
-    def state(self, name):
+    def state(self, name, default=0):
         row = self.db.execute("SELECT v FROM state WHERE k=?", (name,)).fetchone()
-        return row[0] if row else 0
+        return row[0] if row else default
+
+    def is_draft(self, mid):
+        return self.db.execute("SELECT 1 FROM translation_drafts WHERE id=?", (mid,)).fetchone() is not None
+
+    def take_draft(self, mid, actor):
+        with self.db:
+            added = self.db.execute("INSERT OR IGNORE INTO translation_drafts VALUES (?)", (mid,)).rowcount
+            if added:
+                self.db.execute("DELETE FROM state WHERE k=?", (f"translate_until_{actor}",))
+            return bool(added)
 
     def state_set(self, name, value):
         self.set_states(**{name: value})
@@ -89,7 +100,8 @@ class Memory:
         # Live edits can share a timestamp. An export only supersedes a strictly older version.
         condition = ">" if importing else ">="
         return self.db.executemany(
-            f"""INSERT INTO history(id,actor,stamp,text,edited_at) VALUES (:id,:actor,:stamp,:text,:edited_at)
+            f"""INSERT INTO history(id,actor,stamp,text,edited_at) SELECT :id,:actor,:stamp,:text,:edited_at
+                WHERE NOT EXISTS (SELECT 1 FROM translation_drafts WHERE id=:id)
                 ON CONFLICT(id) DO UPDATE SET text=excluded.text, edited_at=excluded.edited_at
                 WHERE history.actor=excluded.actor AND (history.text!=excluded.text OR history.edited_at IS NOT excluded.edited_at)
                   AND ((excluded.edited_at IS NOT NULL AND (excluded.edited_at {condition} history.edited_at

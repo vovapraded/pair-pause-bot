@@ -26,6 +26,7 @@ from telegram.ext import (
 from .analysis import AI, InvalidAnswer, advice_key
 from .config import Config
 from .history import History
+from .horoscope import Horoscope
 from .memory import Memory, ai_rows
 from .quota import DailyQuotaExceeded, Quota, utc_day
 
@@ -40,6 +41,8 @@ FEEDBACK = InlineKeyboardMarkup(
 )
 ADDRESS = re.compile(r"^\s*@(\w+)\b[\s,:!]*(.*)\Z", re.I | re.S)
 HELP = """Я помогаю взять паузу в споре.
+/horoscope — время тихого гороскопа для двоих. Изменить его можно через /horoscope 09:30.
+/translate — бережно переформулировать твоё следующее текстовое сообщение.
 /summary — итоги сегодняшнего дня, /summary вчера — итоги вчерашнего.
 Можно указать дату, например /summary 2026-12-03.
 Чтобы спросить о переписке, напиши @имя_бота и свой вопрос.
@@ -52,6 +55,10 @@ HELP = """Я помогаю взять паузу в споре.
 
 def now():
     return int(time.time())
+
+
+def topic_id(msg):
+    return msg.message_thread_id if getattr(msg, "is_topic_message", False) else 0
 
 
 def is_our_mute(member, deadline):
@@ -73,6 +80,8 @@ class PairBot:
     def __init__(self, cfg, db, ai):
         self.cfg, self.db, self.ai = cfg, db, ai
         self.history = History(cfg, db, ai)
+        self.horoscope = Horoscope(cfg, db, ai)
+        self.unchanged_drafts = set()
         self.history_slot = asyncio.Lock()
         self.quota = Quota(ai.client, cfg, db)
         self.backoff_until = 0
@@ -86,8 +95,9 @@ class PairBot:
             return None
         return self.cfg.author(m.from_user.id)
 
-    async def command(self, update, context):
-        if not self.actor(update):
+    async def command(self, update, context, *, dispatch=False):
+        actor = self.actor(update)
+        if not actor:
             return
         msg = update.message
         parts = msg.text.split(maxsplit=1)
@@ -95,6 +105,24 @@ class PairBot:
         arg = parts[1].strip() if len(parts) == 2 else ""
         if cmd in ("/help", "/start"):
             answer = HELP
+        elif cmd == "/horoscope":
+            answer = self.horoscope.settings(arg)
+        elif cmd == "/translate":
+            if arg:
+                await self.start_translation(update, context, actor, arg, dispatch)
+                return
+            if msg.message_id <= self.db.state(f"translate_after_{actor}"):
+                return
+            self.db.set_states(
+                **{
+                    f"translate_until_{actor}": int(msg.date.timestamp()) + 300,
+                    f"translate_after_{actor}": msg.message_id,
+                    f"translate_topic_{actor}": topic_id(msg),
+                }
+            )
+            answer = (
+                "Пришли фразу отдельным сообщением в течение 5 минут. Я напишу её нежнее и удалю исходник."
+            )
         elif cmd == "/summary":
             await self.history_reply(msg, context.bot, self.actor(update), day=arg)
             return
@@ -104,6 +132,51 @@ class PairBot:
         else:
             return
         await msg.reply_text(answer)
+
+    async def start_translation(self, update, context, actor, text, dispatch):
+        msg = update.message
+        if not self.db.take_draft(msg.message_id, actor):
+            return
+        self.unchanged_drafts.add(msg.message_id)
+        job = self.translate(msg, text)
+        if dispatch:
+            context.application.create_task(job, update=update)
+        else:
+            await job
+
+    async def translate(self, msg, text):
+        try:
+            try:
+                translation = await self.ai.translate(text)
+            except DailyQuotaExceeded:
+                self.db.state_set("quota_empty", utc_day().toordinal())
+                await msg.reply_text(
+                    "Дневная квота AI исчерпана. /quota покажет время обновления.", do_quote=False
+                )
+                return
+            except (httpx.HTTPError, InvalidAnswer) as exc:
+                LOG.warning("Translation failed (%s)", type(exc).__name__)
+                await msg.reply_text(
+                    "Не получилось перевести. Попробуй ещё раз через /translate.", do_quote=False
+                )
+                return
+            if msg.message_id in self.unchanged_drafts:
+                await msg.reply_text(translation, do_quote=False, disable_web_page_preview=True)
+            if msg.message_id not in self.unchanged_drafts:
+                await msg.reply_text(
+                    "Фраза изменилась. Для новой версии вызови /translate ещё раз.", do_quote=False
+                )
+                return
+            try:
+                await msg.delete()
+            except TelegramError as exc:
+                LOG.warning("Draft deletion failed (%s)", type(exc).__name__)
+                await msg.reply_text(
+                    "Перевод готов. Проверь, остался ли исходник. Для удаления мне нужно право «Удаление сообщений».",
+                    do_quote=False,
+                )
+        finally:
+            self.unchanged_drafts.discard(msg.message_id)
 
     async def history_reply(self, msg, bot, actor, *, day=None, question=None):
         today = msg.date.astimezone(self.cfg.zone).date()
@@ -323,11 +396,26 @@ class PairBot:
             return
         msg = update.message or update.edited_message
         edited = update.message is None
+        if self.db.is_draft(msg.message_id):
+            if edited:
+                self.unchanged_drafts.discard(msg.message_id)
+            return
         body = msg.text or msg.caption
         stamp = int(msg.date.timestamp())
         changed = int(msg.edit_date.timestamp()) if edited else None
         address = ADDRESS.match(body or "")
         directed = address and address[1].casefold() == context.bot.username.casefold()
+        if (
+            not edited
+            and msg.text
+            and not body.startswith("/")
+            and not directed
+            and now() <= self.db.state(f"translate_until_{actor}")
+            and msg.message_id > self.db.state(f"translate_after_{actor}")
+            and topic_id(msg) == self.db.state(f"translate_topic_{actor}")
+        ):
+            await self.start_translation(update, context, actor, body, dispatch)
+            return
         if directed or not body or body.startswith("/"):
             if edited:
                 self.db.exclude_message(msg.message_id, actor, stamp, changed)
@@ -449,10 +537,13 @@ def main():
     async def start(app):
         app.bot_data["prune"] = asyncio.create_task(prune_loop())
         app.bot_data["quota"] = asyncio.create_task(handlers.quota.monitor(app.bot))
+        app.bot_data["horoscope"] = asyncio.create_task(handlers.horoscope.run(app.bot))
         try:
             await app.bot.set_my_commands(
                 [
                     ("help", "Как работает бот"),
+                    ("horoscope", "Время ежедневного гороскопа для двоих"),
+                    ("translate", "Сказать следующую фразу нежнее"),
                     ("summary", "Итоги дня по переписке"),
                     ("quota", "Остаток дневной квоты AI"),
                 ],
@@ -462,7 +553,7 @@ def main():
             LOG.warning("Command menu unavailable (%s)", type(exc).__name__)
 
     async def stop(app):
-        tasks = [app.bot_data[k] for k in ("prune", "quota") if k in app.bot_data]
+        tasks = [app.bot_data[k] for k in ("prune", "quota", "horoscope") if k in app.bot_data]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -478,6 +569,13 @@ def main():
         .build()
     )
     target = filters.Chat(cfg.chat) & filters.User(cfg.people)
+    app.add_handler(
+        CommandHandler(
+            ["translate", "horoscope"],
+            partial(handlers.command, dispatch=True),
+            filters=target & filters.UpdateType.MESSAGE,
+        )
+    )
     app.add_handler(
         CommandHandler(
             ["start", "help", "summary", "quota"],

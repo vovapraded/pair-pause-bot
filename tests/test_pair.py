@@ -67,6 +67,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             message_id=mid,
             date=datetime.fromtimestamp(STAMP, UTC),
             reply_text=AsyncMock(return_value=NS(message_id=mid + 1000)),
+            delete=AsyncMock(),
         )
         return NS(message=msg, update_id=mid)
 
@@ -590,6 +591,89 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("квота", update.message.reply_text.await_args.args[0])
         self.bot.send_message.assert_awaited_once()
         self.assertEqual(self.mem.history_count(0, STAMP + 1), 1)
+
+    async def test_translate_takes_only_next_text_from_command_author(self):
+        order = []
+
+        async def send(text, **kwargs):
+            self.assertEqual(text, "Я пойду спать. Доброй ночи!")
+            self.assertFalse(kwargs["do_quote"])
+            order.append("send")
+
+        await self.app.command(self.update(1, 20, "/translate@test_pair_bot"), self.ctx)
+        await self.app.message(self.update(2, 30, "Иду домой"), self.ctx)
+        media = self.update(3, 20, None)
+        media.message.caption = "Фото с прогулки"
+        await self.app.message(media, self.ctx)
+        self.ai.translate.return_value = "Я пойду спать. Доброй ночи!"
+        draft = self.update(4, 20, "я спать")
+        draft.message.reply_text.side_effect = send
+        draft.message.delete.side_effect = lambda: order.append("delete")
+        await self.app.message(draft, self.ctx)
+        await self.app.message(draft, self.ctx)
+        self.assertEqual(order, ["send", "delete"])
+        self.ai.translate.assert_awaited_once_with("я спать")
+        await self.app.message(self.update(5, 20, "До завтра"), self.ctx)
+        self.assertEqual(self.ai.screen.await_count, 3)
+        self.assertEqual([row["id"] for row in self.mem.history_rows(0, STAMP + 1)], [2, 3, 5])
+        self.assertEqual(
+            self.mem.import_history([dict(id=4, actor="A", text="я спать", stamp=STAMP, edited_at=None)]), 0
+        )
+
+    async def test_translate_command_scope_and_expiry(self):
+        for uid, chat in ((40, self.cfg.chat), (20, -1234)):
+            for cmd in ("/translate", "/translate фраза", "/horoscope 10:00"):
+                update = self.update(1, uid, cmd, chat)
+                await self.app.command(update, self.ctx)
+                update.message.reply_text.assert_not_awaited()
+        self.assertEqual(self.app.horoscope.minute, 8 * 60)
+        await self.app.command(self.update(2, 20, "/translate"), self.ctx)
+        later = self.update(3, 20, "Обычная реплика")
+        with patch("pair_pause.bot.now", return_value=STAMP + 301):
+            await self.app.message(later, self.ctx)
+        self.ai.translate.assert_not_awaited()
+        later.message.delete.assert_not_awaited()
+        self.ai.screen.assert_awaited_once()
+
+    async def test_translate_delivery_failures_keep_original(self):
+        self.ai.translate.side_effect = [InvalidAnswer(), "Доброй ночи", "Доброй ночи"]
+        failed = self.update(1, 20, "/translate я спать")
+        await self.app.command(failed, self.ctx)
+        failed.message.delete.assert_not_awaited()
+        unsent = self.update(2, 20, "/translate я спать")
+        unsent.message.reply_text.side_effect = BadRequest("rejected")
+        with self.assertRaises(BadRequest):
+            await self.app.command(unsent, self.ctx)
+        unsent.message.delete.assert_not_awaited()
+        refused = self.update(3, 20, "/translate я спать")
+        refused.message.delete.side_effect = BadRequest("missing permission")
+        await self.app.command(refused, self.ctx)
+        self.assertEqual(refused.message.reply_text.await_args_list[0].args[0], "Доброй ночи")
+        self.assertIn("Удаление сообщений", refused.message.reply_text.await_args.args[0])
+
+    async def test_translation_keeps_edited_message(self):
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def translate(text):
+            entered.set()
+            await finish.wait()
+            return "Перевод старой версии"
+
+        self.ai.translate.side_effect = translate
+        await self.app.command(self.update(1, 20, "/translate"), self.ctx)
+        draft = self.update(2, 20, "Старая версия")
+        work = asyncio.create_task(self.app.message(draft, self.ctx))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            edit = self.update(2, 20, "Новая версия").message
+            await self.app.message(NS(message=None, edited_message=edit), self.ctx)
+        finally:
+            finish.set()
+            await work
+        draft.message.delete.assert_not_awaited()
+        self.assertIn("изменилась", draft.message.reply_text.await_args.args[0])
+        self.ai.screen.assert_not_awaited()
+        self.assertEqual(self.mem.history_count(0, STAMP + 1), 0)
 
     async def test_ai_input_and_malformed_output(self):
         def reply(req):
