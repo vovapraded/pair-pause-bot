@@ -111,7 +111,7 @@ class Quota:
                 return
             text = (
                 f"Дневная бесплатная квота Workers AI исчерпана. Новая квота в {self.reset_time(day)}. "
-                "Команды /memory и /forget и ручная запись в память продолжают работать."
+                "Переписка продолжает сохраняться. Итоги дня и ответы на вопросы снова будут доступны после обновления квоты."
             )
             try:
                 await bot.send_message(chat_id=self.cfg.chat, text=text)

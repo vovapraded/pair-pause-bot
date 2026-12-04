@@ -24,16 +24,11 @@ class Memory:
             CREATE TABLE IF NOT EXISTS instance (group_id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS recent (
                 id INTEGER PRIMARY KEY, actor TEXT NOT NULL, stamp INTEGER NOT NULL, text TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS journal_notes (
-                id INTEGER PRIMARY KEY, source TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
-                recorded TEXT NOT NULL, actor TEXT NOT NULL, due TEXT, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS delivered_advice (
                 id INTEGER PRIMARY KEY, fingerprints TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pause_feedback (
                 message_id INTEGER PRIMARY KEY, cue TEXT NOT NULL, vote_a INTEGER, vote_b INTEGER);
-            CREATE TABLE IF NOT EXISTS memory_questions (
-                actor TEXT PRIMARY KEY, message_id INTEGER, expires INTEGER, conversation TEXT);
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -53,6 +48,26 @@ class Memory:
             self.db.close()
             raise ValueError("Эта база принадлежит другой группе.")
 
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY, actor TEXT NOT NULL, stamp INTEGER NOT NULL,
+                text TEXT NOT NULL, edited_at INTEGER);
+            CREATE INDEX IF NOT EXISTS history_stamp ON history(stamp);
+            CREATE VIRTUAL TABLE IF NOT EXISTS history_search USING fts5(text, content='history', content_rowid='id');
+            CREATE TRIGGER IF NOT EXISTS history_insert AFTER INSERT ON history BEGIN
+                INSERT INTO history_search(rowid,text) VALUES (new.id,new.text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS history_update AFTER UPDATE ON history BEGIN
+                INSERT INTO history_search(history_search,rowid,text) VALUES ('delete',old.id,old.text);
+                INSERT INTO history_search(rowid,text) VALUES (new.id,new.text);
+            END;
+        """)
+        if not self.state("history_initialized"):
+            with self.db:
+                self.db.execute("""INSERT OR IGNORE INTO history(id,actor,stamp,text,edited_at)
+                                  SELECT id,actor,stamp,text,edited_at FROM recent""")
+                self.db.execute("INSERT OR REPLACE INTO state VALUES ('history_initialized',1)")
+
     def state(self, name):
         row = self.db.execute("SELECT v FROM state WHERE k=?", (name,)).fetchone()
         return row[0] if row else 0
@@ -66,26 +81,76 @@ class Memory:
 
     def prune(self, now):
         with self.db:
-            self.db.execute("DELETE FROM memory_questions WHERE expires<?", (now,))
             self.db.execute(
                 "DELETE FROM recent WHERE COALESCE(edited_at,stamp) < ?", (now - WINDOW_SECONDS,)
             )
 
-    def question(self, actor, message_id, current):
-        row = self.db.execute(
-            "SELECT conversation FROM memory_questions WHERE actor=? AND message_id=? AND expires>=?",
-            (actor, message_id, current),
-        ).fetchone()
-        return json.loads(row[0]) if row else []
+    def _write_history(self, rows, *, importing=False):
+        # Live edits can share a timestamp. An export only supersedes a strictly older version.
+        condition = ">" if importing else ">="
+        return self.db.executemany(
+            f"""INSERT INTO history(id,actor,stamp,text,edited_at) VALUES (:id,:actor,:stamp,:text,:edited_at)
+                ON CONFLICT(id) DO UPDATE SET text=excluded.text, edited_at=excluded.edited_at
+                WHERE history.actor=excluded.actor AND (history.text!=excluded.text OR history.edited_at IS NOT excluded.edited_at)
+                  AND ((excluded.edited_at IS NOT NULL AND (excluded.edited_at {condition} history.edited_at
+                        OR (history.edited_at IS NULL AND excluded.edited_at>=history.stamp)))
+                    OR (excluded.edited_at IS NULL AND history.edited_at IS NULL AND length(history.text)=1600
+                        AND substr(excluded.text,1,1600)=history.text))""",
+            rows,
+        ).rowcount
 
-    def set_question(self, actor, message_id, current, conversation):
+    def import_history(self, rows):
         with self.db:
+            return self._write_history(rows, importing=True)
+
+    def exclude_message(self, mid, actor, stamp, changed):
+        with self.db:
+            self._write_history([dict(id=mid, actor=actor, stamp=stamp, text="", edited_at=changed)])
             self.db.execute(
-                "INSERT OR REPLACE INTO memory_questions VALUES (?,?,?,?)",
-                (actor, message_id, current + 1800, json.dumps(conversation, ensure_ascii=False)),
+                "DELETE FROM recent WHERE id=? AND actor=? AND COALESCE(edited_at,stamp)<=?",
+                (mid, actor, changed),
             )
 
+    def history_rows(self, start, end):
+        return [
+            dict(row)
+            for row in self.db.execute(
+                "SELECT * FROM history WHERE stamp>=? AND stamp<? AND text!='' ORDER BY stamp,id",
+                (start, end),
+            )
+        ]
+
+    def history_count(self, start, end):
+        return self.db.execute(
+            "SELECT COUNT(*) FROM history WHERE stamp>=? AND stamp<? AND text!=''", (start, end)
+        ).fetchone()[0]
+
+    def history_matches(self, start, end, terms):
+        tokens = list(
+            dict.fromkeys(w[:5] for term in terms for w in re.findall(r"[^\W_]+", term.casefold()))
+        )[:20]
+        if not tokens:
+            return []
+        expression = " OR ".join(f'"{w}"*' for w in tokens)
+        hits = self.db.execute(
+            """SELECT h.id FROM history_search JOIN history h ON h.id=history_search.rowid
+            WHERE history_search MATCH ? AND h.stamp>=? AND h.stamp<? ORDER BY rank,h.id DESC LIMIT 18""",
+            (expression, start, end),
+        ).fetchall()
+        found = {}
+        for (mid,) in hits:
+            for op, order in (("<=", "DESC"), (">=", "ASC")):
+                for row in self.db.execute(
+                    f"""SELECT * FROM history WHERE id{op}? AND stamp>=? AND stamp<? AND text!=''
+                                            ORDER BY id {order} LIMIT 3""",
+                    (mid, start, end),
+                ):
+                    found[row["id"]] = dict(row)
+        return sorted(found.values(), key=lambda r: (r["stamp"], r["id"]))
+
     def add_message(self, mid, actor, stamp, body, now, *, edited_at=None):
+        with self.db:
+            self._write_history([dict(id=mid, actor=actor, stamp=stamp, text=body, edited_at=edited_at)])
         self.prune(now)
         if (edited_at or stamp) < now - WINDOW_SECONDS:
             return False
@@ -126,10 +191,6 @@ class Memory:
             ).fetchone()
             is not None
         )
-
-    def remove_recent(self, mid, actor):
-        with self.db:
-            self.db.execute("DELETE FROM recent WHERE id=? AND actor=?", (mid, actor))
 
     def previous_advice(self):
         return {

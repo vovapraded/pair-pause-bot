@@ -10,7 +10,6 @@ import httpx
 from telegram import (
     BotCommandScopeChat,
     ChatPermissions,
-    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
 )
@@ -26,7 +25,7 @@ from telegram.ext import (
 
 from .analysis import AI, InvalidAnswer, advice_key
 from .config import Config
-from .journal import Journal
+from .history import History
 from .memory import Memory, ai_rows
 from .quota import DailyQuotaExceeded, Quota, utc_day
 
@@ -40,13 +39,11 @@ FEEDBACK = InlineKeyboardMarkup(
     ]
 )
 ADDRESS = re.compile(r"^\s*@(\w+)\b[\s,:!]*(.*)\Z", re.I | re.S)
-EXPLICIT_NOTE = re.compile(
-    r"(?:пожалуйста[,\s]+)?(?:добавь|запиши|запомни)(?:\s+в\s+память)?[,\s]+что\s+(.+)", re.I | re.S
-)
-HELP = """Я помогаю взять паузу в споре и веду общий журнал.
-/memory — открыть журнал, /memory 2 — вторая страница
-/forget номер или тема — удалить запись
-Обратись ко мне по @имени: «запомни …», «убери запись о …» или «сожми память».
+HELP = """Я помогаю взять паузу в споре.
+/summary — итоги сегодняшнего дня, /summary вчера — итоги вчерашнего.
+Можно указать дату, например /summary 2026-12-03.
+Чтобы спросить о переписке, напиши @имя_бота и свой вопрос.
+Для этого я сохраняю текст и подписи к сообщениям вас двоих в этой группе.
 Кнопками под сообщением о паузе каждый может оценить моё решение.
 Досрочно снять паузу с обоих может тот, кому была адресована реплика.
 /quota — остаток бесплатной квоты AI и время обновления
@@ -75,13 +72,13 @@ def can_speak(member):
 class PairBot:
     def __init__(self, cfg, db, ai):
         self.cfg, self.db, self.ai = cfg, db, ai
-        self.journal = Journal(db)
+        self.history = History(cfg, db, ai)
+        self.history_slot = asyncio.Lock()
         self.quota = Quota(ai.client, cfg, db)
         self.backoff_until = 0
         self.screen_slots = asyncio.Semaphore(3)
         self.followup_slots = asyncio.Semaphore(2)
         self.pause_lock = asyncio.Lock()
-        self.memory_locks = {actor: asyncio.Lock() for actor in ("A", "B")}
 
     def actor(self, update):
         m = update.message or update.edited_message
@@ -98,20 +95,32 @@ class PairBot:
         arg = parts[1].strip() if len(parts) == 2 else ""
         if cmd in ("/help", "/start"):
             answer = HELP
-        elif cmd == "/memory":
-            if arg and not re.fullmatch(r"[1-9][0-9]{0,6}", arg):
-                answer = "Укажи номер страницы, например /memory 2."
-            else:
-                answer = self.journal.page(int(arg or 1), self.cfg.names)
+        elif cmd == "/summary":
+            await self.history_reply(msg, context.bot, self.actor(update), day=arg)
+            return
         elif cmd == "/quota":
             answer = await self.quota.report()
             await self.quota.notify(context.bot)
-        elif cmd == "/forget":
-            await self.memory_dialog(msg, context.bot, self.actor(update), "удали " + arg, [])
-            return
         else:
             return
         await msg.reply_text(answer)
+
+    async def history_reply(self, msg, bot, actor, *, day=None, question=None):
+        today = msg.date.astimezone(self.cfg.zone).date()
+        async with self.history_slot:
+            try:
+                if day is not None:
+                    answer = await self.history.summary(day, today, actor)
+                else:
+                    answer = await self.history.ask(question, today, actor)
+            except DailyQuotaExceeded:
+                self.db.state_set("quota_empty", utc_day().toordinal())
+                await self.quota.notify(bot)
+                answer = "Дневная квота AI исчерпана. /quota покажет время обновления."
+            except (httpx.HTTPError, InvalidAnswer) as exc:
+                LOG.warning("History request failed (%s)", type(exc).__name__)
+                answer = "Не удалось подготовить ответ по переписке. Попробуй ещё раз чуть позже."
+        await msg.reply_text(answer, parse_mode="HTML", disable_web_page_preview=True)
 
     async def mute_pair(self, bot, chat_type, pause_until):
         cfg = self.cfg
@@ -175,99 +184,6 @@ class PairBot:
             use_independent_chat_permissions=True,
             **opts,
         )
-
-    async def memory_dialog(self, msg, bot, actor, request, prior):
-        async with self.memory_locks[actor]:
-            await self._memory_dialog(msg, bot, actor, request, prior)
-
-    async def _memory_dialog(self, msg, bot, actor, request, prior):
-        watermark = "memory_request_" + actor
-        if msg.message_id <= self.db.state(watermark):
-            return
-        turns = [*prior, {"role": "user", "text": request[:1500]}]
-        literal = EXPLICIT_NOTE.fullmatch(request.strip()) if not prior else None
-        numbered = re.fullmatch(r"(?:удали|забудь|убери)\s+#?(\d{1,15})[.!]?", request.strip(), re.I)
-        rows = []
-        if literal and len(literal[1].split()) >= 3:
-            plan = {"op": "add", "text": literal[1]}
-        elif numbered:
-            rows = [r for r in self.journal.entries() if r["id"] == int(numbered[1])]
-            plan = (
-                {"op": "delete", "ids": [int(numbered[1])]}
-                if rows
-                else {"op": "reply", "text": "Такой записи нет в /memory."}
-            )
-        elif re.fullmatch(r"сожми\s+(?:память|журнал|memory\.md)[.!]?", request.strip(), re.I):
-            plan = {"op": "compact"}
-        else:
-            rows = self.journal.candidates(" ".join(t["text"] for t in turns))
-            try:
-                plan = await self.ai.memory_request(turns, rows)
-            except DailyQuotaExceeded:
-                self.db.state_set("quota_empty", utc_day().toordinal())
-                await self.quota.notify(bot)
-                plan = {}
-            except (httpx.HTTPError, InvalidAnswer):
-                plan = {}
-        op = plan.get("op")
-        content = plan.get("text") if isinstance(plan.get("text"), str) else ""
-        if op == "add":
-            note = " ".join(content.split())
-            evidence = [" ".join(t["text"].split()).casefold() for t in turns if t["role"] == "user"]
-            if not (1 <= len(note) <= 700 and any(note.casefold() in t for t in evidence)):
-                op, content = "ask", "Какую фразу записать в память? До 700 символов."
-            else:
-                source = {
-                    "id": msg.message_id,
-                    "actor": actor,
-                    "time": msg.date.astimezone(self.cfg.zone).isoformat(),
-                }
-                added = self.journal.record([("manual", source, note)])
-                answer = "Записала в /memory." if added else "Эта заметка уже в /memory."
-        if op == "delete":
-            ids = plan.get("ids")
-            selected = {r["id"]: r for r in rows}
-            if isinstance(ids, list) and ids and all(type(k) is int and k in selected for k in ids):
-                answer = self.journal.remove([selected[k] for k in dict.fromkeys(ids)])
-            else:
-                op, content = "ask", "Какую запись ты имеешь в виду? Можно указать номер из /memory."
-        if op == "compact":
-            changed = await self.compact(bot)
-            answer = (
-                f"Проверила журнал. Изменено записей: {changed}."
-                if changed is not None
-                else "Локальная очистка выполнена. Для смыслового сжатия попробуйте ещё раз позже."
-            )
-        elif op == "show":
-            answer = self.journal.page(1, self.cfg.names)
-        elif op == "ask" and content:
-            question = content[:600]
-            sent = await msg.reply_text(question, reply_markup=ForceReply(selective=True))
-            self.db.set_question(
-                actor, sent.message_id, now(), (turns + [{"role": "assistant", "text": question}])[-6:]
-            )
-            self.db.state_set(watermark, msg.message_id)
-            return
-        elif op == "reply" and content:
-            answer = content[:600]
-        elif op not in ("add", "delete"):
-            await msg.reply_text(
-                "Не удалось разобрать просьбу. Можно открыть /memory, удалить по номеру через /forget или написать «добавь что …»."
-            )
-            return
-        self.db.set_question(actor, 0, 0, [])
-        self.db.state_set(watermark, msg.message_id)
-        await msg.reply_text(answer)
-
-    async def compact(self, bot):
-        try:
-            return await self.journal.compact(self.ai, datetime.now(self.cfg.zone).date().isoformat())
-        except DailyQuotaExceeded:
-            self.db.state_set("quota_empty", utc_day().toordinal())
-            await self.quota.notify(bot)
-        except (httpx.HTTPError, InvalidAnswer) as exc:
-            LOG.warning("Journal compaction deferred (%s)", type(exc).__name__)
-        return None
 
     async def feedback(self, update, context):
         query = update.callback_query
@@ -408,29 +324,20 @@ class PairBot:
         msg = update.message or update.edited_message
         edited = update.message is None
         body = msg.text or msg.caption
-        if edited and (not body or body.startswith("/")):
-            self.db.remove_recent(msg.message_id, actor)
-            return
-        if not body:
-            return
-        address = ADDRESS.match(body)
-        directed = address and address[1].casefold() == context.bot.username.casefold()
-        reply_id = getattr(getattr(msg, "reply_to_message", None), "message_id", None)
-        prior = self.db.question(actor, reply_id, now()) if reply_id else []
-        if directed or prior:
-            if edited:
-                self.db.remove_recent(msg.message_id, actor)
-            else:
-                dialog = self.memory_dialog(
-                    msg, context.bot, actor, address[2] if directed else body, prior
-                )
-                if dispatch:
-                    context.application.create_task(dialog, update=update)
-                else:
-                    await dialog
-            return
         stamp = int(msg.date.timestamp())
         changed = int(msg.edit_date.timestamp()) if edited else None
+        address = ADDRESS.match(body or "")
+        directed = address and address[1].casefold() == context.bot.username.casefold()
+        if directed or not body or body.startswith("/"):
+            if edited:
+                self.db.exclude_message(msg.message_id, actor, stamp, changed)
+            elif directed:
+                job = self.history_reply(msg, context.bot, actor, question=address[2].strip())
+                if dispatch:
+                    context.application.create_task(job, update=update)
+                else:
+                    await job
+            return
         if not self.db.add_message(msg.message_id, actor, stamp, body, now(), edited_at=changed):
             return
         recent = self.db.window()
@@ -466,7 +373,7 @@ class PairBot:
                 previous = [
                     r for r in recent[:-1] if 0 <= stamp - (r.get("edited_at") or r["stamp"]) <= 180
                 ]
-                cue, remember = await self.ai.screen(
+                cue = await self.ai.screen(
                     ai_rows([latest], self.cfg.zone)[0],
                     ai_rows(previous[-4:], self.cfg.zone),
                     self.db.feedback_examples(latest["text"]),
@@ -486,31 +393,11 @@ class PairBot:
                     (decided - started) * 1000,
                     (time.monotonic() - decided) * 1000,
                 )
-            if not paused and not remember:
-                return
-            dialogue = ai_rows(recent, self.cfg.zone)
-            if remember and latest.get("edited_at") is None:
-                stage = "memory"
-                async with self.followup_slots:
-                    items, notes = await self.ai.archive(dialogue, {latest["id"]})
-                if self.db.is_current(latest):
-                    try:
-                        if items:
-                            self.journal.agreements(items, recent, self.cfg.zone)
-                        if notes:
-                            self.journal.record(notes)
-                    except OSError as exc:
-                        LOG.warning("Journal update failed (%s)", type(exc).__name__)
             if not paused or now() - stamp > 120:
                 return
             stage = "guidance"
-            try:
-                memory = self.journal.relevant(dialogue)
-            except OSError as exc:
-                LOG.warning("Journal read failed (%s)", type(exc).__name__)
-                memory = []
             async with self.followup_slots:
-                advice = await self.ai.guide(dialogue, {"memory.md": memory}, self.db.previous_advice())
+                advice = await self.ai.guide(ai_rows(recent, self.cfg.zone), self.db.previous_advice())
         except DailyQuotaExceeded:
             self.db.state_set("quota_empty", utc_day().toordinal())
             await self.quota.notify(bot)
@@ -559,23 +446,14 @@ def main():
             db.prune(now())
             await asyncio.sleep(60)
 
-    async def maintain_journal(bot):
-        while True:
-            if now() >= db.state("next_journal_check"):
-                changed = await handlers.compact(bot)
-                db.state_set("next_journal_check", now() + (86400 if changed is not None else 3600))
-            await asyncio.sleep(900)
-
     async def start(app):
-        app.bot_data["journal"] = asyncio.create_task(maintain_journal(app.bot))
         app.bot_data["prune"] = asyncio.create_task(prune_loop())
         app.bot_data["quota"] = asyncio.create_task(handlers.quota.monitor(app.bot))
         try:
             await app.bot.set_my_commands(
                 [
                     ("help", "Как работает бот"),
-                    ("memory", "Что записано в памяти"),
-                    ("forget", "Удалить запись из памяти"),
+                    ("summary", "Итоги дня по переписке"),
                     ("quota", "Остаток дневной квоты AI"),
                 ],
                 scope=BotCommandScopeChat(cfg.chat),
@@ -584,7 +462,7 @@ def main():
             LOG.warning("Command menu unavailable (%s)", type(exc).__name__)
 
     async def stop(app):
-        tasks = [app.bot_data[k] for k in ("prune", "quota", "journal") if k in app.bot_data]
+        tasks = [app.bot_data[k] for k in ("prune", "quota") if k in app.bot_data]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -602,7 +480,7 @@ def main():
     target = filters.Chat(cfg.chat) & filters.User(cfg.people)
     app.add_handler(
         CommandHandler(
-            ["start", "help", "memory", "forget", "quota"],
+            ["start", "help", "summary", "quota"],
             handlers.command,
             block=False,
             filters=target & filters.UpdateType.MESSAGE,
