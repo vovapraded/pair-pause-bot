@@ -1,6 +1,9 @@
 import calendar
+from collections import Counter
 from datetime import date, timedelta
 from io import BytesIO
+
+from .diary_store import DayStatus
 
 PERIODS = {"неделя": 7, "месяц": 30, "всё": None}
 MONTHS_PER_PAGE = 4
@@ -19,8 +22,13 @@ MONTHS = (
     "Декабрь",
 )
 WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
-COLORS = {1: "#efa99a", 0: "#badbce", None: "#e1e2e8"}
 INK, MUTED, PAPER = "#272b38", "#555c70", "#fffcf8"
+COLORS = {
+    DayStatus.QUARREL: "#efa99a",
+    DayStatus.PEACEFUL: "#badbce",
+    DayStatus.LOW_CONTACT: "#cacfda",
+    None: PAPER,
+}
 
 
 def fraction(count, total):
@@ -42,15 +50,18 @@ class DiaryStats:
         self.statuses = store.statuses(self.start, self.end)
 
     def summary(self):
-        marked = len(self.statuses)
-        quarrels = sum(self.statuses.values())
-        marked_share = fraction(quarrels, marked) if marked else "пока нет отметок"
+        counts = Counter(self.statuses.values())
+        quarrels = counts[DayStatus.QUARREL]
+        peaceful = counts[DayStatus.PEACEFUL]
+        contact_days = quarrels + peaceful
+        contact_share = fraction(quarrels, contact_days) if contact_days else "пока нет дней с общением"
         return (
-            f"Дневник · {self.start:%d.%m.%Y} — {self.end:%d.%m.%Y}\n"
-            f"Дней со ссорой: {quarrels}\nДней без ссоры: {marked - quarrels}\n"
-            f"Дней без отметки: {self.days - marked}\n\n"
+            f"Дневник · {self.start:%d.%m.%Y} — {self.end:%d.%m.%Y} (UTC)\n"
+            f"Дней со ссорой: {quarrels}\nДней без ссоры: {peaceful}\n"
+            f"Почти не общались: {counts[DayStatus.LOW_CONTACT]}\n"
+            f"Дней без отметки: {self.days - len(self.statuses)}\n\n"
             f"Доля дней со ссорой\nСреди всех дней — {fraction(quarrels, self.days)}\n"
-            f"Среди отмеченных — {marked_share}"
+            f"Среди дней с общением — {contact_share}"
         )
 
     @property
@@ -73,7 +84,7 @@ class DiaryStats:
         weekly = self.period == "неделя"
         columns = 1 if weekly else min(len(months), 2)
         width = 8.0 if columns == 2 or weekly else 6.3
-        height = 2.85 if weekly else 1.65 + 2.95 * ((len(months) + columns - 1) // columns)
+        height = 3.17 if weekly else 1.97 + 2.95 * ((len(months) + columns - 1) // columns)
         fig = Figure(figsize=(width, height), dpi=135, facecolor=PAPER)
         ax = fig.add_axes((0, 0, 1, 1), xlim=(0, width), ylim=(height, 0))
         ax.axis("off")
@@ -82,14 +93,16 @@ class DiaryStats:
             ax.text(x, y, value, va="center", color=color, fontsize=size, **options)
 
         def cell(x, y, step, day, label):
+            status = self.statuses.get(day)
             ax.add_patch(
                 FancyBboxPatch(
                     (x + 0.035, y),
                     step - 0.07,
                     0.31,
                     boxstyle="round,pad=0.005,rounding_size=0.055",
-                    facecolor=COLORS[self.statuses.get(day)],
-                    edgecolor="none",
+                    facecolor=COLORS[status],
+                    edgecolor=MUTED if status is None else "none",
+                    linewidth=0.7,
                 )
             )
             text(x + step / 2, y + 0.155, label, ha="center")
@@ -100,7 +113,7 @@ class DiaryStats:
             start = max(start, date(*months[0], 1))
             end = min(end, date(year, month, calendar.monthrange(year, month)[1]))
         text(0.45, 0.39, "Календарь ссор", 23, weight="bold")
-        text(0.45, 0.76, f"{start:%d.%m.%Y} — {end:%d.%m.%Y}", 12, MUTED)
+        text(0.45, 0.76, f"{start:%d.%m.%Y} — {end:%d.%m.%Y} (UTC)", 12, MUTED)
         gap = 0.38
         panel_width = (width - 0.9 - gap * (columns - 1)) / columns
         step = panel_width / 7
@@ -127,10 +140,25 @@ class DiaryStats:
                         row, col = divmod(first_weekday + number - 1, 7)
                         cell(left + col * step, top + 0.55 + row * 0.365, step, day, str(number))
 
-        for i, (status, label) in enumerate(((1, "Была ссора"), (0, "Без ссоры"), (None, "Нет записи"))):
-            x = 0.5 + i * (width - 0.8) / 3
-            ax.add_patch(Circle((x, height - 0.32), 0.064, color=COLORS[status]))
-            text(x + 0.13, height - 0.32, label, 11)
+        legend = (
+            (DayStatus.QUARREL, "Была ссора"),
+            (DayStatus.PEACEFUL, "Без ссоры"),
+            (DayStatus.LOW_CONTACT, "Почти не общались"),
+            (None, "Нет записи"),
+        )
+        for i, (status, label) in enumerate(legend):
+            x = 0.5 + (i % 2) * (width - 0.8) / 2
+            y = height - 0.64 + (i // 2) * 0.32
+            ax.add_patch(
+                Circle(
+                    (x, y),
+                    0.064,
+                    facecolor=COLORS[status],
+                    edgecolor=MUTED if status is None else "none",
+                    linewidth=0.7,
+                )
+            )
+            text(x + 0.13, y, label, 11)
         out = BytesIO()
         FigureCanvasAgg(fig).print_png(out)
         out.seek(0)

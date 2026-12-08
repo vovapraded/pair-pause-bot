@@ -1,6 +1,6 @@
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -12,7 +12,7 @@ from telegram.error import BadRequest, TimedOut
 
 from pair_pause.diary import Diary, card
 from pair_pause.diary_stats import DiaryStats
-from pair_pause.diary_store import DiaryStore
+from pair_pause.diary_store import DayStatus, DiaryStore
 from pair_pause.import_diary import read_days
 from pair_pause.memory import Memory
 
@@ -96,7 +96,7 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.entry(DAY))
         await self.diary.callback(self.query(buttons[1].callback_data), None)
         await self.diary.callback(self.query(buttons[0].callback_data, who=2), None)
-        self.assertFalse(self.store.entry(DAY)["quarrel"])
+        self.assertFalse(self.store.entry(DAY)["status"])
         self.diary.reward.assert_awaited_once()
         restarted = Diary(self.cfg, self.mem, self.http)
         reply = NS(reply_to_message=NS(message_id=80), text="Тестовое описание", reply_text=AsyncMock())
@@ -157,7 +157,7 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         image = self.msg.reply_photo.await_args.kwargs
         self.assertEqual(Image.open(image["photo"]).format, "PNG")
         self.assertIn("Среди всех дней — 14,3% (1 из 7)", image["caption"])
-        self.assertIn("Среди отмеченных — 50% (1 из 2)", image["caption"])
+        self.assertIn("Среди дней с общением — 50% (1 из 2)", image["caption"])
         self.assertIn("без отметки: 5", image["caption"])
         await self.diary.stats(self.msg, "/stats", "неделя", DAY)
         self.assertIn(image["caption"], self.msg.reply_text.await_args.args[0])
@@ -175,13 +175,13 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
             update = self.query(buttons[0].callback_data, who=2)
             query = update.callback_query
             with patch("pair_pause.diary.datetime") as clock:
-                clock.now.return_value = datetime(2026, 1, 16, 0, 1, tzinfo=self.cfg.zone)
+                clock.now.return_value = datetime(2026, 1, 16, 0, 1, tzinfo=timezone.utc)
                 await self.diary.report_callback(update, None)
-                clock.now.assert_called_once_with(self.cfg.zone)
+                clock.now.assert_called_once_with(timezone.utc)
             query.answer.assert_awaited_once()
             if command == "stats":
                 result = query.edit_message_text.await_args.args[0]
-                self.assertIn("Среди отмеченных — пока нет отметок", result)
+                self.assertIn("Среди дней с общением — пока нет дней с общением", result)
             else:
                 media = query.edit_message_media.await_args.kwargs["media"]
                 self.assertEqual(Image.open(BytesIO(media.media.input_file_content)).format, "PNG")
@@ -220,3 +220,54 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         repeat.callback_query.edit_message_text.side_effect = BadRequest("Message is not modified")
         await self.diary.report_callback(repeat, None)
         repeat.callback_query.answer.assert_awaited_once()
+
+    def test_binary_schema_migration_keeps_notes_revisions_and_stale_buttons(self):
+        with self.mem.db:
+            self.mem.db.execute("DROP TABLE diary_days")
+            self.mem.db.execute("""CREATE TABLE diary_days (
+                day TEXT PRIMARY KEY, quarrel INTEGER NOT NULL CHECK(quarrel IN (0,1)),
+                note TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1)""")
+            self.mem.db.execute("INSERT INTO diary_days VALUES ('2026-01-15',1,'Описание',7)")
+        store = DiaryStore(self.mem)
+        self.assertEqual(tuple(store.entry(DAY)), ("2026-01-15", DayStatus.QUARREL, "Описание", 7))
+        self.assertFalse(store.save(DAY, DayStatus.LOW_CONTACT, None, 6))
+        self.assertTrue(store.save(DAY, DayStatus.LOW_CONTACT, None, 7))
+        self.assertEqual(
+            tuple(DiaryStore(self.mem).entry(DAY)), ("2026-01-15", DayStatus.LOW_CONTACT, "Описание", 8)
+        )
+        self.assertEqual(read_days(StringIO("2026-01-15\t2\tОписание")), [("2026-01-15", 2, "Описание")])
+
+    async def test_low_contact_button_notes_statistics_and_reward(self):
+        self.diary.reward = AsyncMock()
+        button = card(DAY, None)[1].inline_keyboard[1][0]
+        self.assertEqual(button.text, "Почти не общались")
+        await self.diary.callback(self.query(button.callback_data), None)
+        self.assertEqual(self.store.entry(DAY)["status"], DayStatus.LOW_CONTACT)
+        self.diary.reward.assert_not_awaited()
+        reply = NS(reply_to_message=NS(message_id=80), text="Разные планы", reply_text=AsyncMock())
+        await self.diary.note_reply(reply, False)
+        self.assertEqual(self.store.entry(DAY)["status"], DayStatus.LOW_CONTACT)
+        self.store.import_days([("2026-01-13", 1, ""), ("2026-01-14", 0, "")])
+        report = DiaryStats(self.store, "неделя", DAY)
+        self.assertIn("Почти не общались: 1", report.summary())
+        self.assertIn("Дней без отметки: 4", report.summary())
+        self.assertIn("Среди всех дней — 14,3% (1 из 7)", report.summary())
+        self.assertIn("Среди дней с общением — 50% (1 из 2)", report.summary())
+        await self.diary.open_day(self.msg, "15.01.2026 нет", DAY)
+        self.diary.reward.assert_awaited_once()
+        await self.diary.open_day(self.msg, "15.01.2026 серый", DAY)
+        self.assertEqual(self.store.entry(DAY)["note"], "Разные планы")
+        self.diary.reward.assert_awaited_once()
+
+    async def test_moscow_poll_after_midnight_targets_previous_utc_date(self):
+        with patch("pair_pause.diary.datetime") as clock:
+            clock.now.return_value = datetime(2026, 1, 16, 0, 29, tzinfo=self.cfg.zone)
+            self.diary.settings("00:30")
+            clock.now.return_value = datetime(2026, 1, 16, 0, 30, tzinfo=self.cfg.zone)
+            await self.diary.deliver(self.bot)
+            clock.now.assert_called_with(self.cfg.zone)
+        posted = self.bot.send_message.await_args.kwargs
+        self.assertIn("15.01.2026 (UTC)", posted["text"])
+        self.assertEqual(
+            posted["reply_markup"].inline_keyboard[1][0].callback_data, "diary:2026-01-15:0:low"
+        )

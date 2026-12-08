@@ -1,4 +1,5 @@
 from datetime import date
+from enum import IntEnum
 
 KITTEN_BASE = "https://raw.githubusercontent.com/vovapraded/kitten-call-bot/fb13e38b416daf2f808dcd83baf13b2cf2d6c771/assets/kittens/"
 STARTER_PHOTOS = (
@@ -19,13 +20,16 @@ STARTER_PHOTOS = (
 )
 
 
+class DayStatus(IntEnum):
+    PEACEFUL = 0
+    QUARREL = 1
+    LOW_CONTACT = 2
+
+
 class DiaryStore:
     def __init__(self, memory):
         self.db = memory.db
         self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS diary_days (
-                day TEXT PRIMARY KEY, quarrel INTEGER NOT NULL CHECK(quarrel IN (0, 1)),
-                note TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1);
             CREATE TABLE IF NOT EXISTS diary_note_prompts (
                 message_id INTEGER PRIMARY KEY, day TEXT NOT NULL, revision INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS diary_photos (
@@ -33,6 +37,17 @@ class DiaryStore:
                 label TEXT NOT NULL, file_id TEXT);
         """)
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(diary_days)")}
+            if "quarrel" in columns:
+                self.db.execute("ALTER TABLE diary_days RENAME TO diary_days_binary")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS diary_days (
+                day TEXT PRIMARY KEY, status INTEGER NOT NULL CHECK(status IN (0, 1, 2)),
+                note TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1)""")
+            if "quarrel" in columns:
+                self.db.execute("""INSERT INTO diary_days(day,status,note,revision)
+                                   SELECT day,quarrel,note,revision FROM diary_days_binary""")
+                self.db.execute("DROP TABLE diary_days_binary")
             initialized = self.db.execute(
                 "INSERT OR IGNORE INTO state VALUES ('diary_photos_initialized', 1)"
             ).rowcount
@@ -45,24 +60,24 @@ class DiaryStore:
     def entry(self, day):
         return self.db.execute("SELECT * FROM diary_days WHERE day=?", (day.isoformat(),)).fetchone()
 
-    def save(self, day, quarrel, note, revision):
+    def save(self, day, status, note, revision):
         # Both partners may be looking at the same old card or note prompt.
         with self.db:
             if revision == 0:
                 return self.db.execute(
-                    "INSERT OR IGNORE INTO diary_days(day,quarrel,note) VALUES (?,?,?)",
-                    (day.isoformat(), quarrel, note or ""),
+                    "INSERT OR IGNORE INTO diary_days(day,status,note) VALUES (?,?,?)",
+                    (day.isoformat(), status, note or ""),
                 ).rowcount
             return self.db.execute(
-                """UPDATE diary_days SET quarrel=?,note=coalesce(?,note),revision=revision+1
+                """UPDATE diary_days SET status=?,note=coalesce(?,note),revision=revision+1
                    WHERE day=? AND revision=?""",
-                (quarrel, note, day.isoformat(), revision),
+                (status, note, day.isoformat(), revision),
             ).rowcount
 
     def import_days(self, rows):
         with self.db:
             return self.db.executemany(
-                "INSERT INTO diary_days(day,quarrel,note) VALUES (?,?,?) ON CONFLICT(day) DO NOTHING",
+                "INSERT INTO diary_days(day,status,note) VALUES (?,?,?) ON CONFLICT(day) DO NOTHING",
                 rows,
             ).rowcount
 
@@ -87,7 +102,7 @@ class DiaryStore:
         return {
             date.fromisoformat(day): status
             for day, status in self.db.execute(
-                "SELECT day,quarrel FROM diary_days WHERE day BETWEEN ? AND ?",
+                "SELECT day,status FROM diary_days WHERE day BETWEEN ? AND ?",
                 (start.isoformat(), end.isoformat()),
             )
         }

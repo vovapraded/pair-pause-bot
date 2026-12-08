@@ -114,10 +114,10 @@ class PairBot:
         elif cmd == "/checkin":
             answer = self.diary.settings(arg)
         elif cmd == "/diary":
-            await self.diary.open_day(msg, arg, datetime.now(self.cfg.zone).date())
+            await self.diary.open_day(msg, arg, datetime.now(timezone.utc).date())
             return
         elif cmd in ("/stats", "/chart"):
-            await self.diary.stats(msg, cmd, arg, datetime.now(self.cfg.zone).date())
+            await self.diary.stats(msg, cmd, arg, datetime.now(timezone.utc).date())
             return
         elif cmd == "/kittens":
             await self.diary.kittens(msg, arg)
@@ -622,7 +622,7 @@ def main():
     app.add_handler(
         CallbackQueryHandler(
             handlers.diary.callback,
-            pattern=r"^diary:[0-9]{4}-[0-9]{2}-[0-9]{2}:[0-9]{1,14}:(yes|no|note)$",
+            pattern=r"^diary:[0-9]{4}-[0-9]{2}-[0-9]{2}:[0-9]{1,14}:(yes|no|low|note)$",
         )
     )
     app.add_handler(

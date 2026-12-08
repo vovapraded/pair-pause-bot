@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from io import BytesIO
 
 import httpx
@@ -15,7 +15,7 @@ from telegram.error import BadRequest, TelegramError
 
 from .daily import DailySchedule
 from .diary_stats import PERIODS, DiaryStats
-from .diary_store import DiaryStore
+from .diary_store import DayStatus, DiaryStore
 
 LOG = logging.getLogger(__name__)
 MAX_NOTE = 3500
@@ -23,7 +23,7 @@ STALE = "Запись уже изменилась. Открой её занов�
 DIARY_HELP = (
     "Открыть день: /diary 15.01.2026\n"
     "Записать или исправить: /diary 15.01.2026 да Описание дня\n"
-    "Статус — да или нет. Без нового текста прежнее описание сохранится. "
+    "Статус — да, нет или серый («Почти не общались»). Без нового текста прежнее описание сохранится. "
     "Чтобы очистить описание, укажи вместо него один дефис."
 )
 PHOTO_HELP = (
@@ -31,6 +31,13 @@ PHOTO_HELP = (
     "/kittens add — отправь команду ответом на фото\n/kittens del 3 — удалить №3 из коллекции"
 )
 PAGE_SIZE = 10
+STATUS_LABELS = {
+    DayStatus.PEACEFUL: "Без ссоры 😇",
+    DayStatus.QUARREL: "Была ссора",
+    DayStatus.LOW_CONTACT: "Почти не общались",
+}
+COMMAND_STATUSES = {"да": DayStatus.QUARREL, "нет": DayStatus.PEACEFUL, "серый": DayStatus.LOW_CONTACT}
+BUTTON_STATUSES = {"yes": DayStatus.QUARREL, "no": DayStatus.PEACEFUL, "low": DayStatus.LOW_CONTACT}
 
 
 def parse_day(value):
@@ -46,13 +53,16 @@ def card(day, entry):
     revision = entry["revision"] if entry else 0
     prefix = f"diary:{day.isoformat()}:{revision}:"
     buttons = [
-        InlineKeyboardButton("Была ссора", callback_data=prefix + "yes"),
-        InlineKeyboardButton("Без ссоры 😇", callback_data=prefix + "no"),
+        InlineKeyboardButton(STATUS_LABELS[DayStatus.QUARREL], callback_data=prefix + "yes"),
+        InlineKeyboardButton(STATUS_LABELS[DayStatus.PEACEFUL], callback_data=prefix + "no"),
     ]
-    rows = [buttons]
-    text = f"Дневник · {day:%d.%m.%Y}\n"
+    rows = [
+        buttons,
+        [InlineKeyboardButton(STATUS_LABELS[DayStatus.LOW_CONTACT], callback_data=prefix + "low")],
+    ]
+    text = f"Дневник · {day:%d.%m.%Y} (UTC)\n"
     if entry:
-        text += "Была ссора" if entry["quarrel"] else "Без ссоры 😇"
+        text += STATUS_LABELS[entry["status"]]
         text += "\n" + (entry["note"] or "Пока без описания.")
         rows.append([InlineKeyboardButton("✏️ Изменить описание", callback_data=prefix + "note")])
     else:
@@ -94,7 +104,7 @@ class Diary(DailySchedule):
     async def deliver(self, bot):
         local = datetime.now(self.cfg.zone)
         if self.due(local):
-            day = local.date()
+            day = local.astimezone(timezone.utc).date()
             text, markup = card(day, self.store.entry(day))
             await self.send_once(bot, local, text=text, reply_markup=markup)
 
@@ -111,21 +121,20 @@ class Diary(DailySchedule):
         entry = self.store.entry(day)
         peaceful = False
         if len(parts) >= 2:
-            status = parts[1].casefold()
-            if status not in {"да", "нет"}:
+            status = COMMAND_STATUSES.get(parts[1].casefold())
+            if status is None:
                 await msg.reply_text(DIARY_HELP)
                 return
             note = parts[2] if len(parts) == 3 else None
             if note and len(note) > MAX_NOTE:
                 await msg.reply_text(f"Описание может содержать до {MAX_NOTE} символов.")
                 return
-            quarrel = status == "да"
             if not self.store.save(
-                day, quarrel, "" if note == "-" else note, entry["revision"] if entry else 0
+                day, status, "" if note == "-" else note, entry["revision"] if entry else 0
             ):
                 await msg.reply_text(f"{STALE} {day:%d.%m.%Y}.")
                 return
-            peaceful = not quarrel and (entry is None or entry["quarrel"])
+            peaceful = status == DayStatus.PEACEFUL and (entry is None or entry["status"] != status)
             entry = self.store.entry(day)
         text, markup = card(day, entry)
         await msg.reply_text(text, reply_markup=markup)
@@ -144,7 +153,7 @@ class Diary(DailySchedule):
         except ValueError:
             await query.answer("Некорректная дата.")
             return
-        if day > datetime.now(self.cfg.zone).date():
+        if day > datetime.now(timezone.utc).date():
             await query.answer("Этот день ещё не наступил.")
             return
         entry = self.store.entry(day)
@@ -157,11 +166,11 @@ class Diary(DailySchedule):
             return
         peaceful = False
         if action != "note":
-            quarrel = action == "yes"
-            if not self.store.save(day, quarrel, None, revision):
+            status = BUTTON_STATUSES[action]
+            if not self.store.save(day, status, None, revision):
                 await query.answer(f"{STALE} {day:%d.%m.%Y}.", show_alert=True)
                 return
-            peaceful = not quarrel and (entry is None or entry["quarrel"])
+            peaceful = status == DayStatus.PEACEFUL and (entry is None or entry["status"] != status)
             revision += 1
         await query.answer()
         if action != "note":
@@ -191,7 +200,7 @@ class Diary(DailySchedule):
             await msg.reply_text(f"Пришли ответ на запрос описания текстом до {MAX_NOTE} символов.")
             return True
         entry = self.store.entry(day)
-        if entry and self.store.save(day, entry["quarrel"], note, prompt["revision"]):
+        if entry and self.store.save(day, entry["status"], note, prompt["revision"]):
             text, markup = card(day, self.store.entry(day))
             await msg.reply_text(f"Описание сохранено.\n{text}", reply_markup=markup)
         else:
@@ -235,7 +244,7 @@ class Diary(DailySchedule):
         await query.answer()
         try:
             await self.stats(
-                msg, "/" + command, period, datetime.now(self.cfg.zone).date(), query=query, page=int(page)
+                msg, "/" + command, period, datetime.now(timezone.utc).date(), query=query, page=int(page)
             )
         except BadRequest as exc:
             if "message is not modified" not in str(exc).casefold():

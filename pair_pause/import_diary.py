@@ -19,7 +19,7 @@ def read_days(stream):
         try:
             raw_day, status, note = row
             day = date.fromisoformat(raw_day).isoformat()
-            if day in seen or status not in {"0", "1"} or len(note) > MAX_NOTE:
+            if day in seen or status not in {"0", "1", "2"} or len(note) > MAX_NOTE:
                 raise ValueError
         except ValueError:
             raise ValueError(f"Некорректная или повторная запись в строке {number}.") from None
