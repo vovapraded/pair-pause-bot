@@ -25,6 +25,7 @@ from telegram.ext import (
 
 from .analysis import AI, InvalidAnswer, advice_key
 from .config import Config
+from .diary import Diary
 from .history import History
 from .horoscope import Horoscope
 from .memory import Memory, ai_rows
@@ -42,6 +43,10 @@ FEEDBACK = InlineKeyboardMarkup(
 ADDRESS = re.compile(r"^\s*@(\w+)\b[\s,:!]*(.*)\Z", re.I | re.S)
 HELP = """Я помогаю взять паузу в споре.
 /horoscope — время тихого гороскопа для двоих. Изменить его можно через /horoscope 09:30.
+/checkin — время вечернего опроса. Изменить: /checkin 22:45.
+/diary — запись за сегодня. Для просмотра и правки другого дня: /diary ДД.ММ.ГГГГ.
+/stats и /chart — статистика и график. Добавь период: неделя, месяц или всё.
+/kittens — посмотреть, добавить или удалить картинки за дни без ссоры.
 /translate — бережно переформулировать твоё следующее текстовое сообщение.
 /summary — итоги сегодняшнего дня, /summary вчера — итоги вчерашнего.
 Можно указать дату, например /summary 2026-12-03.
@@ -79,6 +84,7 @@ def can_speak(member):
 class PairBot:
     def __init__(self, cfg, db, ai):
         self.cfg, self.db, self.ai = cfg, db, ai
+        self.diary = Diary(cfg, db, ai.client)
         self.history = History(cfg, db, ai)
         self.horoscope = Horoscope(cfg, db, ai)
         self.unchanged_drafts = set()
@@ -105,6 +111,17 @@ class PairBot:
         arg = parts[1].strip() if len(parts) == 2 else ""
         if cmd in ("/help", "/start"):
             answer = HELP
+        elif cmd == "/checkin":
+            answer = self.diary.settings(arg)
+        elif cmd == "/diary":
+            await self.diary.open_day(msg, arg, datetime.now(self.cfg.zone).date())
+            return
+        elif cmd in ("/stats", "/chart"):
+            await self.diary.stats(msg, cmd, arg, datetime.now(self.cfg.zone).date())
+            return
+        elif cmd == "/kittens":
+            await self.diary.kittens(msg, arg)
+            return
         elif cmd == "/horoscope":
             answer = self.horoscope.settings(arg)
         elif cmd == "/translate":
@@ -396,6 +413,8 @@ class PairBot:
             return
         msg = update.message or update.edited_message
         edited = update.message is None
+        if await self.diary.note_reply(msg, edited):
+            return
         if self.db.is_draft(msg.message_id):
             if edited:
                 self.unchanged_drafts.discard(msg.message_id)
@@ -537,6 +556,7 @@ def main():
     async def start(app):
         app.bot_data["prune"] = asyncio.create_task(prune_loop())
         app.bot_data["quota"] = asyncio.create_task(handlers.quota.monitor(app.bot))
+        app.bot_data["diary"] = asyncio.create_task(handlers.diary.run(app.bot))
         app.bot_data["horoscope"] = asyncio.create_task(handlers.horoscope.run(app.bot))
         try:
             await app.bot.set_my_commands(
@@ -545,6 +565,11 @@ def main():
                     ("horoscope", "Время ежедневного гороскопа для двоих"),
                     ("translate", "Сказать следующую фразу нежнее"),
                     ("summary", "Итоги дня по переписке"),
+                    ("checkin", "Время ежедневного опроса"),
+                    ("diary", "Дневник — отметить или исправить день"),
+                    ("stats", "Статистика ссор за неделю, месяц или всё время"),
+                    ("chart", "График ссор за выбранный период"),
+                    ("kittens", "Коллекция котят — добавить, посмотреть, удалить"),
                     ("quota", "Остаток дневной квоты AI"),
                 ],
                 scope=BotCommandScopeChat(cfg.chat),
@@ -553,7 +578,7 @@ def main():
             LOG.warning("Command menu unavailable (%s)", type(exc).__name__)
 
     async def stop(app):
-        tasks = [app.bot_data[k] for k in ("prune", "quota", "horoscope") if k in app.bot_data]
+        tasks = [app.bot_data[k] for k in ("prune", "quota", "horoscope", "diary") if k in app.bot_data]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -571,14 +596,14 @@ def main():
     target = filters.Chat(cfg.chat) & filters.User(cfg.people)
     app.add_handler(
         CommandHandler(
-            ["translate", "horoscope"],
+            ["translate", "horoscope", "checkin", "diary", "kittens"],
             partial(handlers.command, dispatch=True),
             filters=target & filters.UpdateType.MESSAGE,
         )
     )
     app.add_handler(
         CommandHandler(
-            ["start", "help", "summary", "quota"],
+            ["start", "help", "summary", "quota", "stats", "chart"],
             handlers.command,
             block=False,
             filters=target & filters.UpdateType.MESSAGE,
@@ -592,6 +617,12 @@ def main():
                 | filters.UpdateType.EDITED_MESSAGE
             ),
             partial(handlers.message, dispatch=True),
+        )
+    )
+    app.add_handler(
+        CallbackQueryHandler(
+            handlers.diary.callback,
+            pattern=r"^diary:[0-9]{4}-[0-9]{2}-[0-9]{2}:[0-9]{1,14}:(yes|no|note)$",
         )
     )
     app.add_error_handler(handlers.error)
