@@ -45,6 +45,7 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
                 message=self.msg,
                 answer=AsyncMock(),
                 edit_message_text=AsyncMock(),
+                edit_message_media=AsyncMock(),
             )
         )
 
@@ -155,9 +156,67 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         await self.diary.stats(self.msg, "/chart", "неделя", DAY)
         image = self.msg.reply_photo.await_args.kwargs
         self.assertEqual(Image.open(image["photo"]).format, "PNG")
-        self.assertIn("50%", image["caption"])
+        self.assertIn("Среди всех дней — 14,3% (1 из 7)", image["caption"])
+        self.assertIn("Среди отмеченных — 50% (1 из 2)", image["caption"])
         self.assertIn("без отметки: 5", image["caption"])
         await self.diary.stats(self.msg, "/stats", "неделя", DAY)
         self.assertIn(image["caption"], self.msg.reply_text.await_args.args[0])
         with self.assertRaises(ValueError):
             read_days(StringIO(data + data))
+
+    async def test_report_buttons_edit_original_report_and_check_access(self):
+        for command in ("stats", "chart"):
+            await self.diary.stats(self.msg, "/" + command, "всё время", DAY)
+            sent = self.msg.reply_text if command == "stats" else self.msg.reply_photo
+            buttons = sent.await_args.kwargs["reply_markup"].inline_keyboard[0]
+            self.assertEqual([b.text for b in buttons], ["неделя", "месяц", "всё время"])
+            for index, key in enumerate(("неделя", "месяц", "всё")):
+                self.assertEqual(buttons[index].callback_data, f"report:{command}:{key}:0")
+            update = self.query(buttons[0].callback_data, who=2)
+            query = update.callback_query
+            with patch("pair_pause.diary.datetime") as clock:
+                clock.now.return_value = datetime(2026, 1, 16, 0, 1, tzinfo=self.cfg.zone)
+                await self.diary.report_callback(update, None)
+                clock.now.assert_called_once_with(self.cfg.zone)
+            query.answer.assert_awaited_once()
+            if command == "stats":
+                result = query.edit_message_text.await_args.args[0]
+                self.assertIn("Среди отмеченных — пока нет отметок", result)
+            else:
+                media = query.edit_message_media.await_args.kwargs["media"]
+                self.assertEqual(Image.open(BytesIO(media.media.input_file_content)).format, "PNG")
+                result = media.caption
+            self.assertIn("10.01.2026 — 16.01.2026", result)
+            self.assertIn("Среди всех дней — 0% (0 из 7)", result)
+            self.assertEqual(sent.await_count, 1)
+        outsider = self.query("report:stats:всё:0", who=3)
+        await self.diary.report_callback(outsider, None)
+        outsider.callback_query.edit_message_text.assert_not_awaited()
+        wrong_group = self.query("report:chart:всё:0")
+        wrong_group.callback_query.message = NS(chat=NS(id=-456))
+        await self.diary.report_callback(wrong_group, None)
+        wrong_group.callback_query.edit_message_media.assert_not_awaited()
+
+    async def test_repeated_selection_and_calendar_paging_across_years(self):
+        self.store.save(date(2024, 2, 29), True, "", 0)
+        report = DiaryStats(self.store, "всё", DAY)
+        self.assertEqual(report.calendar_pages, 6)
+        pages = [report.calendar_months(i) for i in reversed(range(report.calendar_pages))]
+        months = [month for page in pages for month in page]
+        self.assertEqual(len(set(months)), 24)
+        self.assertEqual((months[0], months[-1]), ((2024, 2), (2026, 1)))
+        await self.diary.stats(self.msg, "/chart", "все", DAY)
+        previous = self.msg.reply_photo.await_args.kwargs["reply_markup"].inline_keyboard[1][0]
+        self.assertEqual(previous.callback_data, "report:chart:всё:1")
+        update = self.query(previous.callback_data)
+        with patch("pair_pause.diary.datetime") as clock:
+            clock.now.return_value = datetime(2026, 1, 15, tzinfo=self.cfg.zone)
+            await self.diary.report_callback(update, None)
+        buttons = update.callback_query.edit_message_media.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual(
+            [b.callback_data for b in buttons[1]], ["report:chart:всё:2", "report:chart:всё:0"]
+        )
+        repeat = self.query("report:stats:неделя:0")
+        repeat.callback_query.edit_message_text.side_effect = BadRequest("Message is not modified")
+        await self.diary.report_callback(repeat, None)
+        repeat.callback_query.answer.assert_awaited_once()

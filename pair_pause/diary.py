@@ -4,8 +4,14 @@ from datetime import date, datetime
 from io import BytesIO
 
 import httpx
-from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import TelegramError
+from telegram import (
+    ForceReply,
+    InaccessibleMessage,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+)
+from telegram.error import BadRequest, TelegramError
 
 from .daily import DailySchedule
 from .diary_stats import PERIODS, DiaryStats
@@ -52,6 +58,24 @@ def card(day, entry):
     else:
         text += "Была ли ссора за день? Выберите ответ. Потом можно описать день или ссору."
     return text, InlineKeyboardMarkup(rows)
+
+
+def report_keyboard(cmd, period, page, pages):
+    prefix = f"report:{cmd[1:]}:"
+    rows = [
+        [
+            InlineKeyboardButton("всё время" if key == "всё" else key, callback_data=f"{prefix}{key}:0")
+            for key in PERIODS
+        ]
+    ]
+    navigation = []
+    if page < pages - 1:
+        navigation.append(InlineKeyboardButton("← Раньше", callback_data=f"{prefix}{period}:{page + 1}"))
+    if page > 0:
+        navigation.append(InlineKeyboardButton("Позже →", callback_data=f"{prefix}{period}:{page - 1}"))
+    if navigation:
+        rows.append(navigation)
+    return InlineKeyboardMarkup(rows)
 
 
 class Diary(DailySchedule):
@@ -174,18 +198,48 @@ class Diary(DailySchedule):
             await msg.reply_text(f"{STALE} {day:%d.%m.%Y}.")
         return True
 
-    async def stats(self, msg, cmd, arg, today):
-        period = (arg or "всё").casefold().replace("все", "всё")
+    async def stats(self, msg, cmd, arg, today, *, query=None, page=0):
+        period = (arg or "всё").strip().casefold().replace("ё", "е")
+        if period in ("все", "все время"):
+            period = "всё"
         if period not in PERIODS:
-            await msg.reply_text(f"Выбери период: {cmd} неделя, {cmd} месяц или {cmd} всё.")
+            await msg.reply_text(f"Выбери период: {cmd} неделя, {cmd} месяц или {cmd} всё время.")
             return
         report = DiaryStats(self.store, period, today)
+        pages = report.calendar_pages if cmd == "/chart" else 1
+        page = min(page, pages - 1)
+        markup = report_keyboard(cmd, period, page, pages)
+        summary = report.summary()
         if cmd == "/stats":
-            await msg.reply_text(f"{report.summary()}\n\nГрафик: /chart {period}")
+            send = query.edit_message_text if query else msg.reply_text
+            await send(f"{summary}\n\nКалендарь: /chart {period}", reply_markup=markup)
+            return
+        async with self.chart_lock:
+            photo = await asyncio.to_thread(report.chart, page)
+        if query:
+            media = InputMediaPhoto(media=photo, filename="diary.png", caption=summary)
+            await query.edit_message_media(media=media, reply_markup=markup)
         else:
-            async with self.chart_lock:
-                photo = await asyncio.to_thread(report.chart)
-            await msg.reply_photo(photo=photo, filename="diary.png", caption=report.summary())
+            await msg.reply_photo(photo=photo, filename="diary.png", caption=summary, reply_markup=markup)
+
+    async def report_callback(self, update, context):
+        query = update.callback_query
+        msg = query.message
+        if not msg or msg.chat.id != self.cfg.chat or query.from_user.id not in self.cfg.people:
+            await query.answer("Доступно двум участникам группы.")
+            return
+        if isinstance(msg, InaccessibleMessage):
+            await query.answer("Открой отчёт заново через /stats или /chart.")
+            return
+        _, command, period, page = query.data.split(":")
+        await query.answer()
+        try:
+            await self.stats(
+                msg, "/" + command, period, datetime.now(self.cfg.zone).date(), query=query, page=int(page)
+            )
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).casefold():
+                raise
 
     async def send_photo(self, msg, row, caption):
         try:
