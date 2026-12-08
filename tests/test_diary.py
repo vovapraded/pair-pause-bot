@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from PIL import Image
 from telegram.error import BadRequest, TimedOut
 
-from pair_pause.diary import Diary, card
+from pair_pause.diary import MAX_NOTE, Diary, card
 from pair_pause.diary_stats import DiaryStats
 from pair_pause.diary_store import DayStatus, DiaryStore
 from pair_pause.import_diary import read_days
@@ -23,7 +23,7 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.cfg = NS(chat=-123, people=(1, 2), zone=ZoneInfo("Europe/Moscow"))
+        self.cfg = NS(chat=-123, people=(1, 2), names=("Аня", "Саша"), zone=ZoneInfo("Europe/Moscow"))
         self.mem = Memory(Path(tmp.name) / "db", self.cfg.chat)
         self.addCleanup(self.mem.db.close)
         self.http = AsyncMock()
@@ -89,9 +89,9 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
                 await self.diary.deliver(self.bot)
         self.assertEqual(self.bot.send_message.await_count, 2)
 
-    async def test_reply_after_midnight_stale_second_answer_and_edit(self):
+    async def test_both_can_reply_to_the_same_prompt_and_only_edit_their_own_note(self):
         self.diary.reward = AsyncMock()
-        buttons = card(DAY, None)[1].inline_keyboard[0]
+        buttons = card(DAY, None, self.cfg.names)[1].inline_keyboard[0]
         await self.diary.callback(self.query(buttons[1].callback_data, who=99), None)
         self.assertIsNone(self.store.entry(DAY))
         await self.diary.callback(self.query(buttons[1].callback_data), None)
@@ -100,15 +100,41 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         self.diary.reward.assert_awaited_once()
         restarted = Diary(self.cfg, self.mem, self.http)
         reply = NS(reply_to_message=NS(message_id=80), text="Тестовое описание", reply_text=AsyncMock())
-        self.assertTrue(await restarted.note_reply(reply, False))
-        self.assertEqual(self.store.entry(DAY)["note"], reply.text)
+        self.assertTrue(await restarted.note_reply(reply, False, "A"))
+        self.assertEqual(self.store.entry(DAY)["note_a"], reply.text)
         reply.text = "Запоздалый ответ"
-        await restarted.note_reply(reply, False)
-        self.assertEqual(self.store.entry(DAY)["note"], "Тестовое описание")
-        await restarted.open_day(self.msg, "15.01.2026 да", DAY)
-        self.assertEqual(tuple(self.store.entry(DAY))[1:3], (1, "Тестовое описание"))
-        await restarted.open_day(self.msg, "2026-01-15 да -", DAY)
-        self.assertEqual(self.store.entry(DAY)["note"], "")
+        await restarted.note_reply(reply, False, "A")
+        self.assertEqual(self.store.entry(DAY)["note_a"], "Тестовое описание")
+        reply.text = "Мне запомнилось другое"
+        await restarted.note_reply(reply, False, "B")
+        text = reply.reply_text.await_args.args[0]
+        self.assertIn("Аня\nТестовое описание", text)
+        self.assertIn("Саша\nМне запомнилось другое", text)
+        await restarted.open_day(self.msg, "15.01.2026 да", DAY, "A")
+        self.assertEqual(self.store.entry(DAY)["status"], DayStatus.QUARREL)
+        self.assertEqual(self.store.entry(DAY)["note_a"], "Тестовое описание")
+        await restarted.open_day(self.msg, "2026-01-15 да -", DAY, "A")
+        self.assertEqual(self.store.entry(DAY)["note_a"], "")
+        self.assertEqual(self.store.entry(DAY)["note_b"], "Мне запомнилось другое")
+        await restarted.note_reply(reply, False, "A")
+        self.assertEqual(self.store.entry(DAY)["note_a"], "")
+
+    async def test_full_length_notes_and_imported_description_can_be_read_in_full(self):
+        legacy = "Д" * MAX_NOTE
+        self.store.import_days([(DAY.isoformat(), 1, legacy)])
+        for actor, note in (("B", "Б" * MAX_NOTE), ("A", "А" * MAX_NOTE)):
+            await self.diary.open_day(self.msg, f"15.01.2026 да {note}", DAY, actor)
+        await self.diary.open_day(self.msg, "15.01.2026", DAY, "B")
+        page = self.msg.reply_text.await_args
+        for index, expected in enumerate((legacy, "Аня\n" + "А" * MAX_NOTE, "Саша\n" + "Б" * MAX_NOTE)):
+            self.assertLessEqual(len(page.args[0]), 4096)
+            self.assertIn(expected, page.args[0])
+            if index < 2:
+                button = page.kwargs["reply_markup"].inline_keyboard[-2][-1]
+                update = self.query(button.callback_data)
+                await self.diary.callback(update, None)
+                page = update.callback_query.edit_message_text.await_args
+        self.assertEqual(self.store.entry(DAY)["note"], legacy)
 
     async def test_manual_entry_and_collection_lifecycle(self):
         self.assertEqual(len(self.store.photos(0, 100)), 14)
@@ -116,7 +142,7 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("№14", self.msg.reply_text.await_args.args[0])
         for number in range(1, 15):
             await self.diary.kittens(self.msg, f"del {number}")
-        await self.diary.open_day(self.msg, "2026-01-15 нет Вместе пили чай", DAY)
+        await self.diary.open_day(self.msg, "2026-01-15 нет Вместе пили чай", DAY, "A")
         self.assertIn("пуста", self.msg.reply_text.await_args.args[0])
         self.assertIsNone(DiaryStore(self.mem).random_photo())
         self.msg.reply_to_message = NS(photo=[NS(file_unique_id="stable", file_id="telegram")])
@@ -125,12 +151,12 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.store.photos(0, 3)), 1)
         await self.diary.kittens(self.msg, "show 15")
         self.assertEqual(self.msg.reply_photo.await_args.kwargs["photo"], "telegram")
-        await self.diary.open_day(self.msg, "2026-01-15 да", DAY)
-        await self.diary.open_day(self.msg, "2026-01-15 нет", DAY)
+        await self.diary.open_day(self.msg, "2026-01-15 да", DAY, "A")
+        await self.diary.open_day(self.msg, "2026-01-15 нет", DAY, "A")
         self.assertIn("без ссоры", self.msg.reply_photo.await_args.kwargs["caption"])
-        await self.diary.open_day(self.msg, "2026-01-15 нет Чай и кино", DAY)
+        await self.diary.open_day(self.msg, "2026-01-15 нет Чай и кино", DAY, "A")
         self.assertEqual(self.msg.reply_photo.await_count, 2)
-        self.assertEqual(self.store.entry(DAY)["note"], "Чай и кино")
+        self.assertEqual(self.store.entry(DAY)["note_a"], "Чай и кино")
         await self.diary.kittens(self.msg, "del 15")
         self.assertIsNone(self.store.random_photo())
 
@@ -147,9 +173,10 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         data = "2025-11-01\t1\tПервый день\n2025-12-17\t0\tЧай\n2026-01-08\t1\tОдин\n2026-01-09\t0\tДва\n2026-01-15\t1\tТри\n"
         rows = read_days(StringIO(data))
         self.assertEqual(self.store.import_days(rows), 5)
-        self.store.save(DAY, True, "Исправлено", 1)
+        self.store.save_status(DAY, True, 1, actor="A", note="Исправлено")
         self.assertEqual(self.store.import_days(rows), 0)
-        self.assertEqual(self.store.entry(DAY)["note"], "Исправлено")
+        self.assertEqual(self.store.entry(DAY)["note_a"], "Исправлено")
+        self.assertEqual(self.store.entry(DAY)["note"], "Три")
         for period, counts in [("всё", (76, 5)), ("месяц", (30, 4)), ("неделя", (7, 2))]:
             stats = DiaryStats(self.store, period, DAY)
             self.assertEqual((stats.days, len(stats.statuses)), counts)
@@ -198,7 +225,7 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         wrong_group.callback_query.edit_message_media.assert_not_awaited()
 
     async def test_repeated_selection_and_calendar_paging_across_years(self):
-        self.store.save(date(2024, 2, 29), True, "", 0)
+        self.store.save_status(date(2024, 2, 29), True, 0)
         report = DiaryStats(self.store, "всё", DAY)
         self.assertEqual(report.calendar_pages, 6)
         pages = [report.calendar_months(i) for i in reversed(range(report.calendar_pages))]
@@ -229,23 +256,23 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
                 note TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1)""")
             self.mem.db.execute("INSERT INTO diary_days VALUES ('2026-01-15',1,'Описание',7)")
         store = DiaryStore(self.mem)
-        self.assertEqual(tuple(store.entry(DAY)), ("2026-01-15", DayStatus.QUARREL, "Описание", 7))
-        self.assertFalse(store.save(DAY, DayStatus.LOW_CONTACT, None, 6))
-        self.assertTrue(store.save(DAY, DayStatus.LOW_CONTACT, None, 7))
+        self.assertEqual(tuple(store.entry(DAY))[:4], ("2026-01-15", DayStatus.QUARREL, "Описание", 7))
+        self.assertFalse(store.save_status(DAY, DayStatus.LOW_CONTACT, 6))
+        self.assertTrue(store.save_status(DAY, DayStatus.LOW_CONTACT, 7))
         self.assertEqual(
-            tuple(DiaryStore(self.mem).entry(DAY)), ("2026-01-15", DayStatus.LOW_CONTACT, "Описание", 8)
+            tuple(DiaryStore(self.mem).entry(DAY))[:4], ("2026-01-15", DayStatus.LOW_CONTACT, "Описание", 8)
         )
         self.assertEqual(read_days(StringIO("2026-01-15\t2\tОписание")), [("2026-01-15", 2, "Описание")])
 
     async def test_low_contact_button_notes_statistics_and_reward(self):
         self.diary.reward = AsyncMock()
-        button = card(DAY, None)[1].inline_keyboard[1][0]
+        button = card(DAY, None, self.cfg.names)[1].inline_keyboard[1][0]
         self.assertEqual(button.text, "Почти не общались")
         await self.diary.callback(self.query(button.callback_data), None)
         self.assertEqual(self.store.entry(DAY)["status"], DayStatus.LOW_CONTACT)
         self.diary.reward.assert_not_awaited()
         reply = NS(reply_to_message=NS(message_id=80), text="Разные планы", reply_text=AsyncMock())
-        await self.diary.note_reply(reply, False)
+        await self.diary.note_reply(reply, False, "A")
         self.assertEqual(self.store.entry(DAY)["status"], DayStatus.LOW_CONTACT)
         self.store.import_days([("2026-01-13", 1, ""), ("2026-01-14", 0, "")])
         report = DiaryStats(self.store, "неделя", DAY)
@@ -253,10 +280,10 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Дней без отметки: 4", report.summary())
         self.assertIn("Среди всех дней — 14,3% (1 из 7)", report.summary())
         self.assertIn("Среди дней с общением — 50% (1 из 2)", report.summary())
-        await self.diary.open_day(self.msg, "15.01.2026 нет", DAY)
+        await self.diary.open_day(self.msg, "15.01.2026 нет", DAY, "A")
         self.diary.reward.assert_awaited_once()
-        await self.diary.open_day(self.msg, "15.01.2026 серый", DAY)
-        self.assertEqual(self.store.entry(DAY)["note"], "Разные планы")
+        await self.diary.open_day(self.msg, "15.01.2026 серый", DAY, "A")
+        self.assertEqual(self.store.entry(DAY)["note_a"], "Разные планы")
         self.diary.reward.assert_awaited_once()
 
     async def test_moscow_poll_after_midnight_targets_previous_utc_date(self):

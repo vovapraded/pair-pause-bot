@@ -26,6 +26,9 @@ class DayStatus(IntEnum):
     LOW_CONTACT = 2
 
 
+NOTE_COLUMNS = {"A": "note_a", "B": "note_b"}
+
+
 class DiaryStore:
     def __init__(self, memory):
         self.db = memory.db
@@ -48,6 +51,12 @@ class DiaryStore:
                 self.db.execute("""INSERT INTO diary_days(day,status,note,revision)
                                    SELECT day,quarrel,note,revision FROM diary_days_binary""")
                 self.db.execute("DROP TABLE diary_days_binary")
+            for name in NOTE_COLUMNS.values():
+                if name not in columns:
+                    self.db.execute(f"ALTER TABLE diary_days ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+                    self.db.execute(
+                        f"ALTER TABLE diary_days ADD COLUMN {name}_revision INTEGER NOT NULL DEFAULT 0"
+                    )
             initialized = self.db.execute(
                 "INSERT OR IGNORE INTO state VALUES ('diary_photos_initialized', 1)"
             ).rowcount
@@ -60,18 +69,33 @@ class DiaryStore:
     def entry(self, day):
         return self.db.execute("SELECT * FROM diary_days WHERE day=?", (day.isoformat(),)).fetchone()
 
-    def save(self, day, status, note, revision):
-        # Both partners may be looking at the same old card or note prompt.
+    def save_status(self, day, status, revision, *, actor=None, note=None):
         with self.db:
             if revision == 0:
-                return self.db.execute(
-                    "INSERT OR IGNORE INTO diary_days(day,status,note) VALUES (?,?,?)",
-                    (day.isoformat(), status, note or ""),
+                saved = self.db.execute(
+                    "INSERT OR IGNORE INTO diary_days(day,status) VALUES (?,?)", (day.isoformat(), status)
                 ).rowcount
+            else:
+                saved = self.db.execute(
+                    "UPDATE diary_days SET status=?,revision=revision+1 WHERE day=? AND revision=?",
+                    (status, day.isoformat(), revision),
+                ).rowcount
+            if saved and note is not None:
+                column = NOTE_COLUMNS[actor]
+                self.db.execute(
+                    f"UPDATE diary_days SET {column}=?, {column}_revision=revision WHERE day=?",
+                    (note, day.isoformat()),
+                )
+            return saved
+
+    def save_note(self, day, actor, note, prompt_revision):
+        column = NOTE_COLUMNS[actor]
+        # A partner's reply to the same prompt cannot invalidate this author's answer.
+        with self.db:
             return self.db.execute(
-                """UPDATE diary_days SET status=?,note=coalesce(?,note),revision=revision+1
-                   WHERE day=? AND revision=?""",
-                (status, note, day.isoformat(), revision),
+                f"""UPDATE diary_days SET {column}=?, {column}_revision=revision+1, revision=revision+1
+                    WHERE day=? AND {column}_revision<=?""",
+                (note, day.isoformat(), prompt_revision),
             ).rowcount
 
     def import_days(self, rows):

@@ -11,11 +11,12 @@ from telegram import (
     InlineKeyboardMarkup,
     InputMediaPhoto,
 )
+from telegram.constants import MessageLimit
 from telegram.error import BadRequest, TelegramError
 
 from .daily import DailySchedule
 from .diary_stats import PERIODS, DiaryStats
-from .diary_store import DayStatus, DiaryStore
+from .diary_store import NOTE_COLUMNS, DayStatus, DiaryStore
 
 LOG = logging.getLogger(__name__)
 MAX_NOTE = 3500
@@ -23,8 +24,8 @@ STALE = "Запись уже изменилась. Открой её занов�
 DIARY_HELP = (
     "Открыть день: /diary 15.01.2026\n"
     "Записать или исправить: /diary 15.01.2026 да Описание дня\n"
-    "Статус — да, нет или серый («Почти не общались»). Без нового текста прежнее описание сохранится. "
-    "Чтобы очистить описание, укажи вместо него один дефис."
+    "Статус дня общий — да, нет или серый («Почти не общались»). "
+    "Текст сохраняется от твоего имени. Чтобы очистить своё описание, укажи вместо него один дефис."
 )
 PHOTO_HELP = (
     "/kittens — список картинок\n/kittens show 3 — посмотреть №3\n"
@@ -49,7 +50,7 @@ def parse_day(value):
     raise ValueError("Укажи дату в формате ДД.ММ.ГГГГ или ГГГГ-ММ-ДД.")
 
 
-def card(day, entry):
+def card(day, entry, names, page=0):
     revision = entry["revision"] if entry else 0
     prefix = f"diary:{day.isoformat()}:{revision}:"
     buttons = [
@@ -63,10 +64,26 @@ def card(day, entry):
     text = f"Дневник · {day:%d.%m.%Y} (UTC)\n"
     if entry:
         text += STATUS_LABELS[entry["status"]]
-        text += "\n" + (entry["note"] or "Пока без описания.")
-        rows.append([InlineKeyboardButton("✏️ Изменить описание", callback_data=prefix + "note")])
+        sections = []
+        if entry["note"]:
+            sections.append("Прежняя запись без подписи\n" + entry["note"])
+        for label, column in zip(names, NOTE_COLUMNS.values(), strict=True):
+            sections.append(f"{label[:100]}\n{entry[column] or 'Пока без описания.'}")
+        full_text = "\n\n".join([text, *sections])
+        if len(full_text) <= MessageLimit.MAX_TEXT_LENGTH:
+            text = full_text
+        else:
+            page = min(page, len(sections) - 1)
+            text += f" · {page + 1} из {len(sections)}\n\n{sections[page]}"
+            navigation = []
+            if page:
+                navigation.append(InlineKeyboardButton("← Назад", callback_data=f"{prefix}page{page - 1}"))
+            if page + 1 < len(sections):
+                navigation.append(InlineKeyboardButton("Дальше →", callback_data=f"{prefix}page{page + 1}"))
+            rows.append(navigation)
+        rows.append([InlineKeyboardButton("✏️ Написать своё мнение", callback_data=prefix + "note")])
     else:
-        text += "Была ли ссора за день? Выберите ответ. Потом можно описать день или ссору."
+        text += "Была ли ссора за день? Выберите общую отметку. Затем каждый может описать день своими словами."
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -105,10 +122,10 @@ class Diary(DailySchedule):
         local = datetime.now(self.cfg.zone)
         if self.due(local):
             day = local.astimezone(timezone.utc).date()
-            text, markup = card(day, self.store.entry(day))
+            text, markup = card(day, self.store.entry(day), self.cfg.names)
             await self.send_once(bot, local, text=text, reply_markup=markup)
 
-    async def open_day(self, msg, arg, today):
+    async def open_day(self, msg, arg, today, actor):
         parts = arg.split(maxsplit=2)
         try:
             day = parse_day(parts[0]) if parts else today
@@ -129,14 +146,14 @@ class Diary(DailySchedule):
             if note and len(note) > MAX_NOTE:
                 await msg.reply_text(f"Описание может содержать до {MAX_NOTE} символов.")
                 return
-            if not self.store.save(
-                day, status, "" if note == "-" else note, entry["revision"] if entry else 0
+            if not self.store.save_status(
+                day, status, entry["revision"] if entry else 0, actor=actor, note="" if note == "-" else note
             ):
                 await msg.reply_text(f"{STALE} {day:%d.%m.%Y}.")
                 return
             peaceful = status == DayStatus.PEACEFUL and (entry is None or entry["status"] != status)
             entry = self.store.entry(day)
-        text, markup = card(day, entry)
+        text, markup = card(day, entry, self.cfg.names)
         await msg.reply_text(text, reply_markup=markup)
         if peaceful:
             await self.reward(msg)
@@ -158,34 +175,42 @@ class Diary(DailySchedule):
             return
         entry = self.store.entry(day)
         revision = int(revision)
-        if revision != (entry["revision"] if entry else 0):
-            await query.answer(f"{STALE} {day:%d.%m.%Y}.", show_alert=True)
-            return
-        if action == "note" and not entry:
-            await query.answer("Сначала отметь, была ли ссора.")
+        if action.startswith("page"):
+            text, markup = card(day, entry, self.cfg.names, int(action[4:]))
+            await query.answer()
+            try:
+                await query.edit_message_text(text, reply_markup=markup)
+            except BadRequest as exc:
+                if "message is not modified" not in str(exc).casefold():
+                    raise
             return
         peaceful = False
-        if action != "note":
+        if action == "note":
+            if not entry:
+                await query.answer("Сначала отметь, была ли ссора.")
+                return
+            revision = entry["revision"]
+        else:
             status = BUTTON_STATUSES[action]
-            if not self.store.save(day, status, None, revision):
+            if not self.store.save_status(day, status, revision):
                 await query.answer(f"{STALE} {day:%d.%m.%Y}.", show_alert=True)
                 return
             peaceful = status == DayStatus.PEACEFUL and (entry is None or entry["status"] != status)
             revision += 1
         await query.answer()
         if action != "note":
-            text, markup = card(day, self.store.entry(day))
+            text, markup = card(day, self.store.entry(day), self.cfg.names)
             await query.edit_message_text(text, reply_markup=markup)
         if peaceful:
             await self.reward(msg)
         prompt = await msg.reply_text(
-            f"Как прошёл день {day:%d.%m.%Y}? Если хочешь, опиши день или ссору ответом на это сообщение. "
-            "Этот текст станет описанием дня.",
-            reply_markup=ForceReply(input_field_placeholder="Описание дня или ссоры"),
+            f"Как прошёл день {day:%d.%m.%Y} для каждого из вас? "
+            "Оба можете ответить на это сообщение. Каждый ответ появится в дневнике под именем автора.",
+            reply_markup=ForceReply(input_field_placeholder="Каким был этот день для тебя?"),
         )
         self.store.remember_prompt(prompt.message_id, day, revision)
 
-    async def note_reply(self, msg, edited):
+    async def note_reply(self, msg, edited, actor):
         parent = getattr(msg, "reply_to_message", None)
         if not parent:
             return False
@@ -199,10 +224,9 @@ class Diary(DailySchedule):
         if not note or len(note) > MAX_NOTE:
             await msg.reply_text(f"Пришли ответ на запрос описания текстом до {MAX_NOTE} символов.")
             return True
-        entry = self.store.entry(day)
-        if entry and self.store.save(day, entry["status"], note, prompt["revision"]):
-            text, markup = card(day, self.store.entry(day))
-            await msg.reply_text(f"Описание сохранено.\n{text}", reply_markup=markup)
+        if self.store.save_note(day, actor, note, prompt["revision"]):
+            text, markup = card(day, self.store.entry(day), self.cfg.names)
+            await msg.reply_text(text, reply_markup=markup)
         else:
             await msg.reply_text(f"{STALE} {day:%d.%m.%Y}.")
         return True

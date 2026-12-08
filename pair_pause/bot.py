@@ -114,7 +114,7 @@ class PairBot:
         elif cmd == "/checkin":
             answer = self.diary.settings(arg)
         elif cmd == "/diary":
-            await self.diary.open_day(msg, arg, datetime.now(timezone.utc).date())
+            await self.diary.open_day(msg, arg, datetime.now(timezone.utc).date(), actor)
             return
         elif cmd in ("/stats", "/chart"):
             await self.diary.stats(msg, cmd, arg, datetime.now(timezone.utc).date())
@@ -413,7 +413,7 @@ class PairBot:
             return
         msg = update.message or update.edited_message
         edited = update.message is None
-        if await self.diary.note_reply(msg, edited):
+        if await self.diary.note_reply(msg, edited, actor):
             return
         if self.db.is_draft(msg.message_id):
             if edited:
@@ -622,7 +622,7 @@ def main():
     app.add_handler(
         CallbackQueryHandler(
             handlers.diary.callback,
-            pattern=r"^diary:[0-9]{4}-[0-9]{2}-[0-9]{2}:[0-9]{1,14}:(yes|no|low|note)$",
+            pattern=r"^diary:[0-9]{4}-[0-9]{2}-[0-9]{2}:[0-9]{1,14}:(yes|no|low|note|page[0-2])$",
         )
     )
     app.add_handler(

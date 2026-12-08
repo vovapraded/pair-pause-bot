@@ -2,7 +2,7 @@ import asyncio
 import json
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
@@ -185,6 +185,21 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await self.app.message(m, self.ctx)
             m.message.reply_text.assert_not_awaited()
         self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+
+    async def test_diary_uses_the_sender_for_commands_and_prompt_replies(self):
+        day = date(2026, 1, 15)
+        store = self.app.diary.store
+        store.save_status(day, 1, 0)
+        store.remember_prompt(8, day, 1)
+        first = self.update(10, 20, "/diary 15.01.2026 да Мне хотелось договорить")
+        await self.app.command(first, self.ctx)
+        second = self.update(11, 30, "Мне нужна была пауза")
+        second.message.reply_to_message = NS(message_id=8)
+        await self.app.message(second, self.ctx)
+        page = second.message.reply_text.await_args.args[0]
+        self.assertIn("Первый\nМне хотелось договорить", page)
+        self.assertIn("Второй\nМне нужна была пауза", page)
+        self.assertEqual(store.entry(day)["status"], 1)
 
     async def test_daily_quota_rejection_notifies_even_if_analytics_lags(self):
         req = httpx.Request("POST", "https://test.local/chat")
