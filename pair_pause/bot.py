@@ -45,6 +45,7 @@ HELP = """Я помогаю взять паузу в споре.
 /horoscope — время тихого гороскопа для двоих. Изменить его можно через /horoscope 09:30.
 /checkin — время вечернего опроса. Изменить: /checkin 22:45.
 /diary — запись за сегодня. Для просмотра и правки другого дня: /diary ДД.ММ.ГГГГ.
+/days — дни с описаниями. Выбери дни со ссорами, без ссор или все дни и укажи период кнопками.
 /stats и /chart — статистика и календарь ссор. Выбери период кнопкой под ответом.
 /kittens — посмотреть, добавить или удалить картинки за дни без ссоры.
 /translate — бережно переформулировать твоё следующее текстовое сообщение.
@@ -116,8 +117,8 @@ class PairBot:
         elif cmd == "/diary":
             await self.diary.open_day(msg, arg, datetime.now(timezone.utc).date(), actor)
             return
-        elif cmd in ("/stats", "/chart"):
-            await self.diary.stats(msg, cmd, arg, datetime.now(timezone.utc).date())
+        elif cmd in ("/stats", "/chart", "/days"):
+            await self.diary.report(msg, cmd, arg, datetime.now(timezone.utc).date())
             return
         elif cmd == "/kittens":
             await self.diary.kittens(msg, arg)
@@ -567,6 +568,7 @@ def main():
                     ("summary", "Итоги дня по переписке"),
                     ("checkin", "Время ежедневного опроса"),
                     ("diary", "Дневник — отметить или исправить день"),
+                    ("days", "Дни с описаниями — список по статусу и периоду"),
                     ("stats", "Статистика ссор за неделю, месяц или всё время"),
                     ("chart", "Календарь ссор за выбранный период"),
                     ("kittens", "Коллекция котят — добавить, посмотреть, удалить"),
@@ -603,7 +605,7 @@ def main():
     )
     app.add_handler(
         CommandHandler(
-            ["start", "help", "summary", "quota", "stats", "chart"],
+            ["start", "help", "summary", "quota", "stats", "chart", "days"],
             handlers.command,
             block=False,
             filters=target & filters.UpdateType.MESSAGE,
@@ -628,7 +630,7 @@ def main():
     app.add_handler(
         CallbackQueryHandler(
             handlers.diary.report_callback,
-            pattern=r"^report:(stats|chart):(неделя|месяц|всё):[0-9]{1,5}$",
+            pattern=r"^report:(stats|chart|all|quarrel|peaceful):(неделя|месяц|всё):[0-9]{1,5}$",
         )
     )
     app.add_error_handler(handlers.error)

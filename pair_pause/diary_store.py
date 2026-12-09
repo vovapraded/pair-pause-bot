@@ -131,6 +131,15 @@ class DiaryStore:
             )
         }
 
+    def described_days(self, start, end, status):
+        return self.db.execute(
+            """SELECT day,status,note,note_a,note_b FROM diary_days
+               WHERE day BETWEEN ? AND ? AND (? IS NULL OR status=?)
+                 AND (note != '' OR note_a != '' OR note_b != '')
+               ORDER BY day DESC""",
+            (start.isoformat(), end.isoformat(), status, status),
+        )
+
     def photos(self, offset, limit):
         return self.db.execute(
             "SELECT * FROM diary_photos ORDER BY id LIMIT ? OFFSET ?", (limit, offset)

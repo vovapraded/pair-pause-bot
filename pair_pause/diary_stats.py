@@ -40,11 +40,15 @@ def month_index(day):
     return day.year * 12 + day.month - 1
 
 
+def period_start(store, period, today):
+    days = PERIODS[period]
+    return today - timedelta(days=days - 1) if days else store.first_day(today)
+
+
 class DiaryStats:
     def __init__(self, store, period, today):
         self.period = period
-        days = PERIODS[period]
-        self.start = today - timedelta(days=days - 1) if days else store.first_day(today)
+        self.start = period_start(store, period, today)
         self.end = today
         self.days = (today - self.start).days + 1
         self.statuses = store.statuses(self.start, self.end)

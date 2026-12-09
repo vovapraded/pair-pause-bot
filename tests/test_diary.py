@@ -180,20 +180,20 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         for period, counts in [("всё", (76, 5)), ("месяц", (30, 4)), ("неделя", (7, 2))]:
             stats = DiaryStats(self.store, period, DAY)
             self.assertEqual((stats.days, len(stats.statuses)), counts)
-        await self.diary.stats(self.msg, "/chart", "неделя", DAY)
+        await self.diary.report(self.msg, "/chart", "неделя", DAY)
         image = self.msg.reply_photo.await_args.kwargs
         self.assertEqual(Image.open(image["photo"]).format, "PNG")
         self.assertIn("Среди всех дней — 14,3% (1 из 7)", image["caption"])
         self.assertIn("Среди дней с общением — 50% (1 из 2)", image["caption"])
         self.assertIn("без отметки: 5", image["caption"])
-        await self.diary.stats(self.msg, "/stats", "неделя", DAY)
+        await self.diary.report(self.msg, "/stats", "неделя", DAY)
         self.assertIn(image["caption"], self.msg.reply_text.await_args.args[0])
         with self.assertRaises(ValueError):
             read_days(StringIO(data + data))
 
     async def test_report_buttons_edit_original_report_and_check_access(self):
         for command in ("stats", "chart"):
-            await self.diary.stats(self.msg, "/" + command, "всё время", DAY)
+            await self.diary.report(self.msg, "/" + command, "всё время", DAY)
             sent = self.msg.reply_text if command == "stats" else self.msg.reply_photo
             buttons = sent.await_args.kwargs["reply_markup"].inline_keyboard[0]
             self.assertEqual([b.text for b in buttons], ["неделя", "месяц", "всё время"])
@@ -224,6 +224,84 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         await self.diary.report_callback(wrong_group, None)
         wrong_group.callback_query.edit_message_media.assert_not_awaited()
 
+    async def test_described_days_filters_and_utc_periods(self):
+        self.store.import_days([
+            ("2025-12-16", 1, "До начала месяца"),
+            ("2025-12-17", 0, "Начало месяца"),
+            ("2026-01-08", 2, "До начала недели"),
+            ("2026-01-09", 1, "Начало недели"),
+            ("2026-01-10", 2, "Отдельные планы"),
+            ("2026-01-11", 0, ""),
+            ("2026-01-12", 1, " \n\t"),
+            ("2026-01-14", 0, ""),
+            ("2026-01-16", 1, "Завтра"),
+        ])
+        self.store.save_status(DAY, 1, 0, actor="A", note="Я расстроилась")
+        self.store.save_note(DAY, "B", "Мне нужна была пауза", 1)
+        self.store.save_note(date(2026, 1, 14), "B", "Ходили гулять", 1)
+        await self.diary.report(self.msg, "/days", "", DAY)
+        sent = self.msg.reply_text.await_args
+        text = sent.args[0]
+        self.assertIn("Аня\nЯ расстроилась\n\nСаша\nМне нужна была пауза", text)
+        self.assertIn("Прежняя запись без подписи\nДо начала месяца", text)
+        self.assertLess(text.index("Мне нужна была пауза"), text.index("Ходили гулять"))
+        for excluded in ("11.01.2026", "12.01.2026", "Завтра", "Пока без описания"):
+            self.assertNotIn(excluded, text)
+        filters, periods = sent.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual([b.text for b in filters], ["Все дни", "Со ссорами", "Без ссор"])
+        self.assertEqual([b.text for b in periods], ["неделя", "месяц", "всё время"])
+
+        async def click(button):
+            update = self.query(button.callback_data, who=2)
+            with patch("pair_pause.diary.datetime") as clock:
+                clock.now.return_value = datetime(2026, 1, 15, 23, 58, tzinfo=timezone.utc)
+                await self.diary.report_callback(update, None)
+                clock.now.assert_called_once_with(timezone.utc)
+            return update.callback_query.edit_message_text.await_args
+
+        month = await click(periods[1])
+        self.assertIn("Начало месяца", month.args[0])
+        self.assertNotIn("До начала месяца", month.args[0])
+        peaceful = await click(month.kwargs["reply_markup"].inline_keyboard[0][2])
+        self.assertIn("Начало месяца", peaceful.args[0])
+        self.assertNotIn("Отдельные планы", peaceful.args[0])
+        self.assertNotIn("Я расстроилась", peaceful.args[0])
+        week = await click(peaceful.kwargs["reply_markup"].inline_keyboard[1][0])
+        self.assertIn("Ходили гулять", week.args[0])
+        self.assertNotIn("Начало месяца", week.args[0])
+        quarrel = await click(week.kwargs["reply_markup"].inline_keyboard[0][1])
+        self.assertIn("Начало недели", quarrel.args[0])
+        self.assertIn("Я расстроилась", quarrel.args[0])
+        self.assertNotIn("Ходили гулять", quarrel.args[0])
+        all_days = await click(quarrel.kwargs["reply_markup"].inline_keyboard[0][0])
+        self.assertIn("Отдельные планы", all_days.args[0])
+        self.assertNotIn("До начала недели", all_days.args[0])
+
+    async def test_days_pages_keep_dates_and_full_notes_and_recover_when_list_empties(self):
+        self.store.save_status(DAY, 1, 0, actor="A", note="а" * MAX_NOTE)
+        self.store.save_note(DAY, "B", "б" * MAX_NOTE, 1)
+        self.store.import_days([("2026-01-14", 1, "Предыдущий день")])
+        await self.diary.report(self.msg, "/days", "неделя", DAY)
+        first = self.msg.reply_text.await_args
+        oldest = first.kwargs["reply_markup"].inline_keyboard[-1][0]
+        self.assertIn("15.01.2026 · Была ссора\nАня\n" + "а" * MAX_NOTE, first.args[0])
+        self.assertLessEqual(len(first.args[0]), 4096)
+        update = self.query(oldest.callback_data)
+        with patch("pair_pause.diary.datetime") as clock:
+            clock.now.return_value = datetime(2026, 1, 15, 22, tzinfo=timezone.utc)
+            await self.diary.report_callback(update, None)
+        second = update.callback_query.edit_message_text.await_args
+        self.assertIn("15.01.2026 · Была ссора\nСаша\n" + "б" * MAX_NOTE, second.args[0])
+        self.assertIn("14.01.2026 · Была ссора\nПрежняя запись без подписи\nПредыдущий день", second.args[0])
+        self.assertLessEqual(len(second.args[0]), 4096)
+        self.assertEqual(
+            second.kwargs["reply_markup"].inline_keyboard[-1][0].callback_data, "report:all:неделя:0"
+        )
+        await self.diary.report(self.msg, "/days", "неделя", DAY, page=1, category="peaceful")
+        empty = self.msg.reply_text.await_args
+        self.assertIn("нет дней с описаниями", empty.args[0])
+        self.assertEqual(len(empty.kwargs["reply_markup"].inline_keyboard), 2)
+
     async def test_repeated_selection_and_calendar_paging_across_years(self):
         self.store.save_status(date(2024, 2, 29), True, 0)
         report = DiaryStats(self.store, "всё", DAY)
@@ -232,7 +310,7 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         months = [month for page in pages for month in page]
         self.assertEqual(len(set(months)), 24)
         self.assertEqual((months[0], months[-1]), ((2024, 2), (2026, 1)))
-        await self.diary.stats(self.msg, "/chart", "все", DAY)
+        await self.diary.report(self.msg, "/chart", "все", DAY)
         previous = self.msg.reply_photo.await_args.kwargs["reply_markup"].inline_keyboard[1][0]
         self.assertEqual(previous.callback_data, "report:chart:всё:1")
         update = self.query(previous.callback_data)

@@ -15,7 +15,7 @@ from telegram.constants import MessageLimit
 from telegram.error import BadRequest, TelegramError
 
 from .daily import DailySchedule
-from .diary_stats import PERIODS, DiaryStats
+from .diary_stats import PERIODS, DiaryStats, period_start
 from .diary_store import NOTE_COLUMNS, DayStatus, DiaryStore
 
 LOG = logging.getLogger(__name__)
@@ -39,6 +39,11 @@ STATUS_LABELS = {
 }
 COMMAND_STATUSES = {"да": DayStatus.QUARREL, "нет": DayStatus.PEACEFUL, "серый": DayStatus.LOW_CONTACT}
 BUTTON_STATUSES = {"yes": DayStatus.QUARREL, "no": DayStatus.PEACEFUL, "low": DayStatus.LOW_CONTACT}
+DAY_LISTS = {
+    "all": ("Все дни", None),
+    "quarrel": ("Со ссорами", DayStatus.QUARREL),
+    "peaceful": ("Без ссор", DayStatus.PEACEFUL),
+}
 
 
 def parse_day(value):
@@ -48,6 +53,16 @@ def parse_day(value):
         except ValueError:
             continue
     raise ValueError("Укажи дату в формате ДД.ММ.ГГГГ или ГГГГ-ММ-ДД.")
+
+
+def note_sections(entry, names, *, show_missing=False):
+    sections = []
+    if entry["note"].strip():
+        sections.append("Прежняя запись без подписи\n" + entry["note"])
+    for label, column in zip(names, NOTE_COLUMNS.values(), strict=True):
+        if entry[column].strip() or show_missing:
+            sections.append(f"{label[:100]}\n{entry[column] or 'Пока без описания.'}")
+    return sections
 
 
 def card(day, entry, names, page=0):
@@ -64,11 +79,7 @@ def card(day, entry, names, page=0):
     text = f"Дневник · {day:%d.%m.%Y} (UTC)\n"
     if entry:
         text += STATUS_LABELS[entry["status"]]
-        sections = []
-        if entry["note"]:
-            sections.append("Прежняя запись без подписи\n" + entry["note"])
-        for label, column in zip(names, NOTE_COLUMNS.values(), strict=True):
-            sections.append(f"{label[:100]}\n{entry[column] or 'Пока без описания.'}")
+        sections = note_sections(entry, names, show_missing=True)
         full_text = "\n\n".join([text, *sections])
         if len(full_text) <= MessageLimit.MAX_TEXT_LENGTH:
             text = full_text
@@ -87,22 +98,58 @@ def card(day, entry, names, page=0):
     return text, InlineKeyboardMarkup(rows)
 
 
-def report_keyboard(cmd, period, page, pages):
-    prefix = f"report:{cmd[1:]}:"
-    rows = [
+def report_keyboard(report, period, page, has_more):
+    prefix = f"report:{report}:"
+    rows = []
+    if report in DAY_LISTS:
+        rows.append(
+            [
+                InlineKeyboardButton(label, callback_data=f"report:{key}:{period}:0")
+                for key, (label, _) in DAY_LISTS.items()
+            ]
+        )
+    rows.append(
         [
             InlineKeyboardButton("всё время" if key == "всё" else key, callback_data=f"{prefix}{key}:0")
             for key in PERIODS
         ]
-    ]
+    )
     navigation = []
-    if page < pages - 1:
+    if has_more:
         navigation.append(InlineKeyboardButton("← Раньше", callback_data=f"{prefix}{period}:{page + 1}"))
     if page > 0:
         navigation.append(InlineKeyboardButton("Позже →", callback_data=f"{prefix}{period}:{page - 1}"))
     if navigation:
         rows.append(navigation)
     return InlineKeyboardMarkup(rows)
+
+
+def described_pages(entries, header, names):
+    text = header
+    for entry in entries:
+        day = date.fromisoformat(entry["day"])
+        heading = f"{day:%d.%m.%Y} · {STATUS_LABELS[entry['status']]}"
+        for index, section in enumerate(note_sections(entry, names)):
+            block = f"{heading}\n{section}" if index == 0 else section
+            if len(text) + 2 + len(block) > MessageLimit.MAX_TEXT_LENGTH:
+                yield text
+                text = header
+                block = f"{heading}\n{section}"
+            text += "\n\n" + block
+    yield text if text != header else header + "\n\nЗа этот период нет дней с описаниями."
+
+
+def day_list_page(store, names, category, period, today, page):
+    label, status = DAY_LISTS[category]
+    start = period_start(store, period, today)
+    period_label = "всё время" if period == "всё" else period
+    header = f"{label} · {period_label}\n{start:%d.%m.%Y} — {today:%d.%m.%Y} (UTC)"
+    pages = described_pages(store.described_days(start, today, status), header, names)
+    # If entries were removed, an old navigation button still opens the last available page.
+    for index, text in enumerate(pages):
+        if index == page:
+            break
+    return text, report_keyboard(category, period, index, next(pages, None) is not None)
 
 
 class Diary(DailySchedule):
@@ -231,20 +278,24 @@ class Diary(DailySchedule):
             await msg.reply_text(f"{STALE} {day:%d.%m.%Y}.")
         return True
 
-    async def stats(self, msg, cmd, arg, today, *, query=None, page=0):
+    async def report(self, msg, cmd, arg, today, *, query=None, page=0, category="all"):
         period = (arg or "всё").strip().casefold().replace("ё", "е")
         if period in ("все", "все время"):
             period = "всё"
         if period not in PERIODS:
             await msg.reply_text(f"Выбери период: {cmd} неделя, {cmd} месяц или {cmd} всё время.")
             return
+        send = query.edit_message_text if query else msg.reply_text
+        if cmd == "/days":
+            text, markup = day_list_page(self.store, self.cfg.names, category, period, today, page)
+            await send(text, reply_markup=markup)
+            return
         report = DiaryStats(self.store, period, today)
         pages = report.calendar_pages if cmd == "/chart" else 1
         page = min(page, pages - 1)
-        markup = report_keyboard(cmd, period, page, pages)
+        markup = report_keyboard(cmd[1:], period, page, page + 1 < pages)
         summary = report.summary()
         if cmd == "/stats":
-            send = query.edit_message_text if query else msg.reply_text
             await send(f"{summary}\n\nКалендарь: /chart {period}", reply_markup=markup)
             return
         async with self.chart_lock:
@@ -262,13 +313,15 @@ class Diary(DailySchedule):
             await query.answer("Доступно двум участникам группы.")
             return
         if isinstance(msg, InaccessibleMessage):
-            await query.answer("Открой отчёт заново через /stats или /chart.")
+            await query.answer("Открой отчёт заново через /days, /stats или /chart.")
             return
-        _, command, period, page = query.data.split(":")
+        _, report, period, page = query.data.split(":")
+        command = "/days" if report in DAY_LISTS else "/" + report
         await query.answer()
         try:
-            await self.stats(
-                msg, "/" + command, period, datetime.now(timezone.utc).date(), query=query, page=int(page)
+            await self.report(
+                msg, command, period, datetime.now(timezone.utc).date(), query=query, page=int(page),
+                category=report,
             )
         except BadRequest as exc:
             if "message is not modified" not in str(exc).casefold():

@@ -201,6 +201,20 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Второй\nМне нужна была пауза", page)
         self.assertEqual(store.entry(day)["status"], 1)
 
+    async def test_days_command_reads_only_inside_the_configured_group_for_its_partners(self):
+        today = datetime.now(UTC).date()
+        self.app.diary.store.save_status(today, 0, 0, actor="B", note="Вместе приготовили ужин")
+        command = "/days@test_pair_bot месяц"
+        for who, chat in ((40, self.cfg.chat), (20, -1234)):
+            update = self.update(1, who, command, chat)
+            await self.app.command(update, self.ctx)
+            update.message.reply_text.assert_not_awaited()
+        update = self.update(2, 20, command)
+        await self.app.command(update, self.ctx)
+        text = update.message.reply_text.await_args.args[0]
+        self.assertIn("Все дни · месяц", text)
+        self.assertIn("Второй\nВместе приготовили ужин", text)
+
     async def test_daily_quota_rejection_notifies_even_if_analytics_lags(self):
         req = httpx.Request("POST", "https://test.local/chat")
         res = httpx.Response(429, request=req)
