@@ -149,6 +149,16 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("previous_queries", self.ai.call.await_args_list[1].args[1])
         self.assertIn("proposed", self.ai.call.await_args_list[-1].args[1])
 
+    async def test_empty_model_object_triggers_a_second_search_that_can_succeed(self):
+        self.db.import_history([row(i, START + i, "На пробежке") for i in range(1, 120)])
+        self.db.add_message(150, "B", START + 150, "Тайник за комодом.", START + 150)
+        point = {"points": [{"id": 150, "text": "За комодом.", "quote": "за комодом"}]}
+        self.ai.call.side_effect = [
+            {"queries": ["пробежка"]}, {"ids": []}, {}, {"queries": ["тайник"]}, point, point,
+        ]
+        result = await self.history.ask("Куда спрятали сюрприз?", DAY, "A")
+        self.assertIn("1234567890/150", result)
+
     async def test_counts_are_exact_for_local_day_after_an_edit(self):
         self.db.import_history([row(i, START + i, "Текст") for i in range(1, 205)])
         self.db.exclude_message(1, "A", START + 1, START + 500)
