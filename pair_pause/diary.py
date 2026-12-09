@@ -55,12 +55,12 @@ def parse_day(value):
     raise ValueError("Укажи дату в формате ДД.ММ.ГГГГ или ГГГГ-ММ-ДД.")
 
 
-def note_sections(entry, names, *, show_missing=False):
+def note_sections(entry, names, *, for_card=False):
     sections = []
     if entry["note"].strip():
-        sections.append("Прежняя запись без подписи\n" + entry["note"])
+        sections.append(("Прежняя запись без подписи\n" if for_card else "") + entry["note"])
     for label, column in zip(names, NOTE_COLUMNS.values(), strict=True):
-        if entry[column].strip() or show_missing:
+        if entry[column].strip() or for_card:
             sections.append(f"{label[:100]}\n{entry[column] or 'Пока без описания.'}")
     return sections
 
@@ -79,7 +79,7 @@ def card(day, entry, names, page=0):
     text = f"Дневник · {day:%d.%m.%Y} (UTC)\n"
     if entry:
         text += STATUS_LABELS[entry["status"]]
-        sections = note_sections(entry, names, show_missing=True)
+        sections = note_sections(entry, names, for_card=True)
         full_text = "\n\n".join([text, *sections])
         if len(full_text) <= MessageLimit.MAX_TEXT_LENGTH:
             text = full_text

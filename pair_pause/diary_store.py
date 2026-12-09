@@ -57,6 +57,15 @@ class DiaryStore:
                     self.db.execute(
                         f"ALTER TABLE diary_days ADD COLUMN {name}_revision INTEGER NOT NULL DEFAULT 0"
                     )
+            self.db.execute("""UPDATE diary_days SET note='', revision=revision+1
+                               WHERE note != '' AND (note_a != '' OR note_b != '')""")
+            for event in ("insert", "update"):
+                self.db.execute(f"""CREATE TRIGGER IF NOT EXISTS diary_replace_unsigned_note_{event}
+                    AFTER {event} ON diary_days
+                    WHEN NEW.note != '' AND (NEW.note_a != '' OR NEW.note_b != '')
+                    BEGIN
+                        UPDATE diary_days SET note='' WHERE day=NEW.day;
+                    END""")
             initialized = self.db.execute(
                 "INSERT OR IGNORE INTO state VALUES ('diary_photos_initialized', 1)"
             ).rowcount

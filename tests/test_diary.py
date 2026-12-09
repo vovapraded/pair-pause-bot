@@ -119,22 +119,56 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         await restarted.note_reply(reply, False, "A")
         self.assertEqual(self.store.entry(DAY)["note_a"], "")
 
-    async def test_full_length_notes_and_imported_description_can_be_read_in_full(self):
+    async def test_full_length_opinions_replace_imported_text_and_remain_readable(self):
         legacy = "Д" * MAX_NOTE
         self.store.import_days([(DAY.isoformat(), 1, legacy)])
+        await self.diary.open_day(self.msg, "15.01.2026", DAY, "A")
+        self.assertIn(legacy, self.msg.reply_text.await_args.args[0])
         for actor, note in (("B", "Б" * MAX_NOTE), ("A", "А" * MAX_NOTE)):
             await self.diary.open_day(self.msg, f"15.01.2026 да {note}", DAY, actor)
+            self.assertEqual(self.store.entry(DAY)["note"], "")
         await self.diary.open_day(self.msg, "15.01.2026", DAY, "B")
         page = self.msg.reply_text.await_args
-        for index, expected in enumerate((legacy, "Аня\n" + "А" * MAX_NOTE, "Саша\n" + "Б" * MAX_NOTE)):
+        for index, expected in enumerate(("Аня\n" + "А" * MAX_NOTE, "Саша\n" + "Б" * MAX_NOTE)):
             self.assertLessEqual(len(page.args[0]), 4096)
             self.assertIn(expected, page.args[0])
-            if index < 2:
+            if index == 0:
                 button = page.kwargs["reply_markup"].inline_keyboard[-2][-1]
                 update = self.query(button.callback_data)
                 await self.diary.callback(update, None)
                 page = update.callback_query.edit_message_text.await_args
-        self.assertEqual(self.store.entry(DAY)["note"], legacy)
+
+    async def test_unsigned_note_survives_status_and_clear_until_an_opinion_is_saved(self):
+        self.store.import_days([(DAY.isoformat(), 0, "Описание до опроса")])
+        await self.diary.open_day(self.msg, "15.01.2026 да", DAY, "A")
+        await self.diary.open_day(self.msg, "15.01.2026 да -", DAY, "B")
+        self.assertFalse(self.store.save_note(DAY, "B", "Ответ на старый запрос", 1))
+        self.assertEqual(self.store.entry(DAY)["note"], "Описание до опроса")
+        self.store.remember_prompt(80, DAY, self.store.entry(DAY)["revision"])
+        reply = NS(reply_to_message=NS(message_id=80), text="Мой взгляд", reply_text=AsyncMock())
+        await self.diary.note_reply(reply, False, "B")
+        self.assertEqual(self.store.entry(DAY)["note"], "")
+        self.assertIn("Саша\nМой взгляд", reply.reply_text.await_args.args[0])
+        await self.diary.open_day(self.msg, "15.01.2026 да -", DAY, "B")
+        await self.diary.report(self.msg, "/days", "", DAY)
+        self.assertIn("нет дней с описаниями", self.msg.reply_text.await_args.args[0])
+
+    def test_existing_mixed_days_keep_signed_notes_on_migration(self):
+        self.store.import_days([("2026-01-14", 1, "Только прежнее описание")])
+        with self.mem.db:
+            # Seed a row as it existed before the database enforced exclusive note formats.
+            self.mem.db.execute("DROP TRIGGER diary_replace_unsigned_note_insert")
+            self.mem.db.execute("""INSERT INTO diary_days(day,status,note,note_a,note_b,revision,
+                                                          note_a_revision,note_b_revision)
+                                   VALUES ('2026-01-15',0,'Прежнее','Мнение А','Мнение Б',7,5,7)""")
+        for _ in range(2):
+            store = DiaryStore(self.mem)
+            entry = store.entry(DAY)
+            self.assertEqual((entry["note"], entry["note_a"], entry["note_b"]), ("", "Мнение А", "Мнение Б"))
+            self.assertEqual(
+                (entry["revision"], entry["note_a_revision"], entry["note_b_revision"]), (8, 5, 7)
+            )
+            self.assertEqual(store.entry(date(2026, 1, 14))["note"], "Только прежнее описание")
 
     async def test_manual_entry_and_collection_lifecycle(self):
         self.assertEqual(len(self.store.photos(0, 100)), 14)
@@ -176,7 +210,7 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         self.store.save_status(DAY, True, 1, actor="A", note="Исправлено")
         self.assertEqual(self.store.import_days(rows), 0)
         self.assertEqual(self.store.entry(DAY)["note_a"], "Исправлено")
-        self.assertEqual(self.store.entry(DAY)["note"], "Три")
+        self.assertEqual(self.store.entry(DAY)["note"], "")
         for period, counts in [("всё", (76, 5)), ("месяц", (30, 4)), ("неделя", (7, 2))]:
             stats = DiaryStats(self.store, period, DAY)
             self.assertEqual((stats.days, len(stats.statuses)), counts)
@@ -243,7 +277,8 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         sent = self.msg.reply_text.await_args
         text = sent.args[0]
         self.assertIn("Аня\nЯ расстроилась\n\nСаша\nМне нужна была пауза", text)
-        self.assertIn("Прежняя запись без подписи\nДо начала месяца", text)
+        self.assertIn("16.12.2025 · Была ссора\nДо начала месяца", text)
+        self.assertNotIn("Прежняя запись без подписи", text)
         self.assertLess(text.index("Мне нужна была пауза"), text.index("Ходили гулять"))
         for excluded in ("11.01.2026", "12.01.2026", "Завтра", "Пока без описания"):
             self.assertNotIn(excluded, text)
@@ -292,7 +327,7 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
             await self.diary.report_callback(update, None)
         second = update.callback_query.edit_message_text.await_args
         self.assertIn("15.01.2026 · Была ссора\nСаша\n" + "б" * MAX_NOTE, second.args[0])
-        self.assertIn("14.01.2026 · Была ссора\nПрежняя запись без подписи\nПредыдущий день", second.args[0])
+        self.assertIn("14.01.2026 · Была ссора\nПредыдущий день", second.args[0])
         self.assertLessEqual(len(second.args[0]), 4096)
         self.assertEqual(
             second.kwargs["reply_markup"].inline_keyboard[-1][0].callback_data, "report:all:неделя:0"
