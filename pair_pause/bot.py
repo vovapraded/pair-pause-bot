@@ -227,7 +227,9 @@ class PairBot:
                 if day is not None:
                     answer = await self.history.summary(day, today, actor)
                 else:
-                    answer = await self.history.ask(question, today, actor)
+                    parent = getattr(msg, "reply_to_message", None)
+                    reply_id = parent.message_id if parent and parent.chat_id == self.cfg.chat else None
+                    answer = await self.history.ask(question, today, actor, reply_id=reply_id)
             except DailyQuotaExceeded:
                 self.db.state_set("quota_empty", utc_day().toordinal())
                 await self.quota.notify(bot)

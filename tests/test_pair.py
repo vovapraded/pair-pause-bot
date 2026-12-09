@@ -710,12 +710,14 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_summary_and_questions_reach_only_the_pair_without_triggering_pauses(self):
         await self.app.message(self.update(1, 20, "Встречаемся у театра."), self.ctx)
         point = {"points": [{"id": 1, "text": "Встреча у театра.", "quote": "у театра"}]}
-        self.ai.call.side_effect = [point, {"start": None, "end": None, "terms": ["театр"]}, point]
+        self.ai.call.side_effect = [point, {"start": None, "end": None, "queries": ["театр"]}, point]
         summary = self.update(2, 30, "/summary@test_pair_bot")
         await self.app.command(summary, self.ctx)
         self.assertIn("Итоги за", summary.message.reply_text.await_args.args[0])
         mention = self.update(3, 30, "@TEST_PAIR_BOT, где встречаемся?")
+        mention.message.reply_to_message = self.update(1, 20, "Встречаемся у театра.").message
         await self.app.message(mention, self.ctx)
+        self.assertEqual(self.ai.call.await_args.args[1]["reply_to"]["id"], 1)
         self.assertIn("Встреча у театра.", mention.message.reply_text.await_args.args[0])
         for uid, chat in ((40, self.cfg.chat), (20, -1234)):
             foreign = self.update(4, uid, "@test_pair_bot где?", chat)

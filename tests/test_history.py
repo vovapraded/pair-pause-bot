@@ -92,7 +92,7 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
 
         async def answer(prompt, payload, limit):
             if "task" not in payload:
-                return {"start": None, "end": None, "terms": ["театр", "билеты"]}
+                return {"start": None, "end": None, "queries": ["театр", "билеты"]}
             selected = {m["id"] for m in payload["messages"]}
             self.assertTrue({10, 11} <= selected)
             self.assertNotIn(155, selected)
@@ -106,21 +106,97 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("пока нет", await self.history.ask("Что решили?", DAY, "A"))
         self.ai.call.assert_not_awaited()
         self.db.import_history([row(1, START, "Привет")])
-        self.ai.call.side_effect = [{"start": None, "end": None, "terms": ["поезд"]}, {"points": []}]
+        self.ai.call.side_effect = [{"start": None, "end": None, "queries": ["поезд"]}, {"points": []}]
         self.assertIn("не нашла", await self.history.ask("Какой поезд?", DAY, "A"))
         for mid, quote in ((1, "несуществующая цитата"), (42, "привет")):
             with self.assertRaises(InvalidAnswer):
                 verified_points({"points": [{"id": mid, "text": "Ответ", "quote": quote}]}, {1: "привет"})
 
+    async def test_rare_paraphrase_survives_common_hits_and_keeps_later_confirmation(self):
+        rows = [row(i, START + i * 60, "Ещё один билет") for i in range(1, 481)]
+        rows[19]["text"] = "Забронировал купе в фирменном."
+        rows[24]["text"] = "Поменяла на нижнюю полку 17."
+        self.db.import_history(rows)
+        used = []
+
+        async def answer(prompt, payload, limit):
+            if "passages" in payload:
+                used.append("rerank")
+                self.assertIn(20, [p["id"] for p in payload["passages"]])
+                return {"ids": [99999, 20]}
+            if "messages" in payload:
+                self.assertIn(25, [m["id"] for m in payload["messages"]])
+                used.append("check" if "proposed" in payload else "answer")
+                return {"points": [{"id": 25, "text": "Нижняя, 17.", "quote": "нижнюю полку 17"}]}
+            return {"mode": "lookup", "queries": ["билет", "купе фирменный"]}
+
+        self.ai.call.side_effect = answer
+        result = await self.history.ask("Какие у нас места в поезде?", DAY, "A")
+        self.assertIn("1234567890/25", result)
+        self.assertEqual(used, ["rerank", "answer", "check"])
+
+    async def test_second_search_when_no_vocabulary_overlap_and_unsupported_claim_rejected(self):
+        self.db.import_history([row(i, START + i, "обычная реплика") for i in range(1, 120)])
+        self.db.add_message(150, "B", START + 150, "Конверт в комоде.", START + 150)
+        self.ai.call.side_effect = [
+            {"mode": "lookup", "queries": ["бумаги"]},
+            {"queries": ["конверт"]},
+            {"points": [{"id": 150, "text": "Паспорт точно в комоде.", "quote": "Конверт в комоде"}]},
+            {"points": []},
+        ]
+        result = await self.history.ask("Где мой паспорт?", DAY, "A")
+        self.assertIn("не нашла", result)
+        self.assertIn("previous_queries", self.ai.call.await_args_list[1].args[1])
+        self.assertIn("proposed", self.ai.call.await_args_list[-1].args[1])
+
+    async def test_counts_are_exact_for_local_day_after_an_edit(self):
+        self.db.import_history([row(i, START + i, "Текст") for i in range(1, 205)])
+        self.db.exclude_message(1, "A", START + 1, START + 500)
+        self.db.add_message(205, "A", START + 86400, "Следующий день", START + 86400)
+        self.ai.call.return_value = {"mode": "counts", "start": DAY.isoformat(), "end": DAY.isoformat()}
+        result = await self.history.ask("Кто из нас больше писал сегодня?", DAY, "A")
+        for expected in ("203", "Первый — 101", "Второй — 102", "04.12.2026"):
+            self.assertIn(expected, result)
+        self.ai.call.assert_awaited_once()
+
+    async def test_general_question_uses_windows_across_whole_archive_and_labels_sample(self):
+        self.db.import_history([row(i, START + i * 60, "Планы на день") for i in range(1, 501)])
+        seen = set()
+
+        def summarize(prompt, payload, limit):
+            if "messages" in payload:
+                messages = payload["messages"]
+                seen.update(m["id"] for m in messages)
+                return grounded(messages)
+            if "preliminary_points" in payload:
+                return grounded(payload["preliminary_points"])
+            return {"mode": "overview", "queries": []}
+
+        self.ai.call.side_effect = summarize
+        result = await self.history.ask("О чём мы вообще общаемся?", DAY, "A")
+        self.assertTrue({1, 500} <= seen)
+        self.assertTrue(any(220 < i < 280 for i in seen))
+        self.assertIn(f"{len(seen)} из 500", result)
+        self.assertLess(len(seen), 180)
+
+    def test_fragment_respects_time_boundaries_and_numeric_ids_are_exact(self):
+        self.db.import_history([
+            row(1, START, "Поезд 73122"), row(10, START + 3600, "Поезд 7312"),
+            row(20, START + 3660, "Утром"), row(40, START + 7260, "Другая тема"),
+        ])
+        self.assertEqual(self.db.history_hits(*ALL_TIME, "7312"), [10])
+        self.assertEqual([r["id"] for r in self.db.history_context(10, *ALL_TIME)], [10, 20])
+        self.assertEqual([r["id"] for r in self.db.history_context(10, START, START + 3660)], [10])
+
     def test_edit_lost_caption_and_import_do_not_restore_old_search_results(self):
         self.db.add_message(1, "A", START, "Синие билеты", START)
         self.db.add_message(1, "A", START, "Красные билеты", START + 90, edited_at=START + 90)
         self.db.import_history([row(1, START, "Синие билеты")])
-        self.assertFalse(self.db.history_matches(*ALL_TIME, ["Синие"]))
+        self.assertFalse(self.db.history_hits(*ALL_TIME, "Синие"))
         self.assertEqual(self.db.history_rows(START, START + 1)[0]["text"], "Красные билеты")
         self.db.exclude_message(1, "A", START, START + 100)
         self.db.import_history([row(1, START, "Синие билеты")])
-        self.assertFalse(self.db.history_matches(*ALL_TIME, ["билеты"]))
+        self.assertFalse(self.db.history_hits(*ALL_TIME, "билеты"))
         self.assertEqual(self.db.history_count(*ALL_TIME), 0)
         self.assertFalse(self.db.window())
 
@@ -137,8 +213,8 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         md.write_text("Прежний журнал")
         for _ in range(2):
             db = Memory(path, self.cfg.chat)
-            self.assertEqual([r["id"] for r in db.history_matches(*ALL_TIME, ["буфер"])], [5])
-            self.assertFalse(db.history_matches(*ALL_TIME, ["заметка"]))
+            self.assertEqual(db.history_hits(*ALL_TIME, "буфер"), [5])
+            self.assertFalse(db.history_hits(*ALL_TIME, "заметка"))
             db.prune(START)
             db.db.close()
         self.assertEqual(md.read_text(), "Прежний журнал")

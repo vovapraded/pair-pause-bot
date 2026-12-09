@@ -5,6 +5,27 @@ from datetime import datetime
 from pathlib import Path
 
 WINDOW_SECONDS = 45 * 60
+SEARCH_STOP = frozenset(
+    "а в во и или к ко на по про у о об с со за от до для из мы я ты он она они вы мне нас нам мы "
+    "мой моя наш наши что это то тот та как когда где куда кто какой какая какое какие сколько "
+    "почему зачем чем чего чего-нибудь ли бы же там тут еще уже раз очень было были был была "
+    "мысль чат чате переписке сообщения обсуждали говорили писали вспомни напомни пожалуйста".split()
+)
+
+
+def search_tokens(query):
+    tokens = []
+    for word in re.findall(r"[^\W_]+", query.casefold()):
+        if word in SEARCH_STOP or (len(word) < 2 and not word.isdecimal()):
+            continue
+        # Prefixes catch common Russian inflections. Keep exact numbers and identifiers.
+        if len(word) >= 5 and re.fullmatch(r"[а-яё]+", word):
+            token = f'"{word[:max(4, len(word) - 2)]}"*'
+        else:
+            token = f'"{word}"'
+        if token not in tokens:
+            tokens.append(token)
+    return tokens[:20]
 
 
 def words(text):
@@ -137,28 +158,51 @@ class Memory:
             "SELECT COUNT(*) FROM history WHERE stamp>=? AND stamp<? AND text!=''", (start, end)
         ).fetchone()[0]
 
-    def history_matches(self, start, end, terms):
-        tokens = list(
-            dict.fromkeys(w[:5] for term in terms for w in re.findall(r"[^\W_]+", term.casefold()))
-        )[:20]
+    def history_hits(self, start, end, query):
+        tokens = search_tokens(query)
         if not tokens:
             return []
-        expression = " OR ".join(f'"{w}"*' for w in tokens)
-        hits = self.db.execute(
-            """SELECT h.id FROM history_search JOIN history h ON h.id=history_search.rowid
-            WHERE history_search MATCH ? AND h.stamp>=? AND h.stamp<? ORDER BY rank,h.id DESC LIMIT 18""",
-            (expression, start, end),
-        ).fetchall()
-        found = {}
-        for (mid,) in hits:
-            for op, order in (("<=", "DESC"), (">=", "ASC")):
-                for row in self.db.execute(
-                    f"""SELECT * FROM history WHERE id{op}? AND stamp>=? AND stamp<? AND text!=''
-                                            ORDER BY id {order} LIMIT 3""",
-                    (mid, start, end),
-                ):
-                    found[row["id"]] = dict(row)
-        return sorted(found.values(), key=lambda r: (r["stamp"], r["id"]))
+        return [
+            row[0] for row in self.db.execute(
+                """SELECT h.id FROM history_search JOIN history h ON h.id=history_search.rowid
+                   WHERE history_search MATCH ? AND h.stamp>=? AND h.stamp<?
+                   ORDER BY rank,h.stamp DESC,h.id DESC LIMIT 48""",
+                (" OR ".join(tokens), start, end),
+            )
+        ]
+
+    def history_context(self, mid, start, end, radius=6):
+        anchor = self.db.execute(
+            "SELECT * FROM history WHERE id=? AND stamp>=? AND stamp<? AND text!=''", (mid, start, end)
+        ).fetchone()
+        if not anchor:
+            return []
+        stamp = anchor["stamp"]
+        bounds = (max(start, stamp - WINDOW_SECONDS), min(end, stamp + WINDOW_SECONDS + 1))
+        groups = []
+        for op, order in (("<", "DESC"), (">", "ASC")):
+            rows = self.db.execute(
+                f"""SELECT * FROM history WHERE (stamp,id){op}(?,?) AND stamp>=? AND stamp<? AND text!=''
+                    ORDER BY stamp {order},id {order} LIMIT ?""",
+                (stamp, mid, *bounds, radius),
+            )
+            groups.append([dict(row) for row in rows])
+        return [*reversed(groups[0]), dict(anchor), *groups[1]]
+
+    def history_sample(self, start, end, count, windows=16):
+        positions = [1 + (count - 1) * i // (windows - 1) for i in range(windows)]
+        anchors = self.db.execute(
+            f"""SELECT id FROM (SELECT id, row_number() OVER (ORDER BY stamp,id) AS pos FROM history
+                WHERE stamp>=? AND stamp<? AND text!='') WHERE pos IN ({','.join('?' for _ in positions)})""",
+            (start, end, *positions),
+        )
+        return {r["id"]: r for (mid,) in anchors for r in self.history_context(mid, start, end, radius=4)}
+
+    def history_counts_by_actor(self, start, end):
+        return dict(self.db.execute(
+            "SELECT actor,count(*) FROM history WHERE stamp>=? AND stamp<? AND text!='' GROUP BY actor",
+            (start, end),
+        ))
 
     def add_message(self, mid, actor, stamp, body, now, *, edited_at=None):
         with self.db:
