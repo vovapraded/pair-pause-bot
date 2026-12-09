@@ -13,7 +13,7 @@ from telegram import ChatPermissions, Update
 from telegram.error import BadRequest
 
 from pair_pause.analysis import AI, InvalidAnswer, advice_key, read_advice
-from pair_pause.bot import PairBot
+from pair_pause.bot import MuteResult, PairBot, focus_seconds
 from pair_pause.config import Config
 from pair_pause.import_history import read_export
 from pair_pause.memory import Memory
@@ -66,7 +66,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             caption=None,
             message_id=mid,
             date=datetime.fromtimestamp(STAMP, UTC),
-            reply_text=AsyncMock(return_value=NS(message_id=mid + 1000)),
+            reply_text=AsyncMock(return_value=NS(message_id=mid + 1000, edit_text=AsyncMock())),
             delete=AsyncMock(),
         )
         return NS(message=msg, update_id=mid)
@@ -106,6 +106,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 message=NS(message_id=announcement, chat=NS(id=chat or self.cfg.chat)),
                 answer=AsyncMock(),
                 edit_message_reply_markup=AsyncMock(),
+                edit_message_text=AsyncMock(),
             ),
         )
 
@@ -171,7 +172,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.bot.restrict_chat_member.side_effect = restrict
         self.bot.get_chat_member.side_effect = member
         result = await self.app.mute_pair(self.bot, "supergroup", STAMP + 300)
-        self.assertIn("добровольную", result)
+        self.assertIs(result, MuteResult.UNAVAILABLE)
         self.assertTrue(self.bot.restrict_chat_member.await_args.args[2].can_send_messages)
 
     async def test_no_other_chat_or_member_and_no_replay(self):
@@ -388,6 +389,123 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await job
         self.assertEqual(self.mem.state("release_update"), 4)
         self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+
+    def test_focus_duration(self):
+        for arg, seconds in (
+            ("1 минуту", 60), ("2 минуты", 120), ("30 МИНУТ", 1800), ("15мин", 900),
+            ("1 час", 3600), ("2 часа", 7200), ("5 часов", 18000), ("8784 ч", 366 * 86400),
+            ("", 0), ("30", 0), ("-1 час", 0), ("0 минут", 0), ("1.5 часа", 0),
+            ("2 часа назад", 0), ("527041 мин", 0), ("9" * 1000 + " минут", 0),
+        ):
+            with self.subTest(arg=arg):
+                self.assertEqual(focus_seconds(arg), seconds)
+
+    async def test_focus_mutes_both_and_either_can_end_it_after_restart(self):
+        for mid, arg, seconds, clicker in ((1, "2 часа", 7200, 20), (3, "30 минут", 1800, 30)):
+            command = self.update(mid, 20, f"/focus@test_pair_bot {arg}")
+            await self.app.command(command, self.ctx)
+            for uid in self.cfg.people:
+                self.assertFalse(self.members[uid].can_send_messages)
+                self.assertEqual(self.members[uid].until_date.timestamp(), STAMP + seconds)
+            announcement = command.message.reply_text.return_value
+            keyboard = announcement.edit_text.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual(len(keyboard), 1)
+            self.assertEqual(keyboard[0][0].text, "Выйти из фокуса")
+            self.assertEqual(keyboard[0][0].callback_data, "pause:release")
+            fresh_db = Memory(self.cfg.path, self.cfg.chat)
+            self.addCleanup(fresh_db.db.close)
+            restarted = PairBot(self.cfg, fresh_db, self.ai)
+            for who, message_id, chat in ((40, mid + 1000, None), (30, mid + 1000, -321), (20, 999, None)):
+                await restarted.release(self.release_button(who, mid + 1, message_id, chat), self.ctx)
+                self.assertTrue(all(self.members[u].status == "restricted" for u in self.cfg.people))
+            click = self.release_button(clicker, mid + 1, mid + 1000)
+            await restarted.release(click, self.ctx)
+            click.callback_query.edit_message_text.assert_awaited_once()
+            self.assertTrue(all(self.members[u].status == "member" for u in self.cfg.people))
+            await self.app.command(command, self.ctx)
+            self.assertEqual(command.message.reply_text.await_count, 1)
+        self.ai.screen.assert_not_awaited()
+
+    async def test_focus_expiry_and_stale_buttons(self):
+        await self.app.command(self.update(1, 30, "/focus 1 минуту"), self.ctx)
+        await self.app.command(self.update(2, 20, "/focus 2 часа"), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+        with patch("pair_pause.bot.now", return_value=STAMP + 60):
+            old = self.release_button(30, 3, 1001)
+            await self.app.release(old, self.ctx)
+            old.callback_query.edit_message_text.assert_not_awaited()
+            # Telegram lifts the restrictions at until_date.
+            for uid in self.cfg.people:
+                self.members[uid] = NS(status="member", user=NS(id=uid))
+            await self.app.command(self.update(4, 30, "/focus 30 минут"), self.ctx)
+            await self.app.release(self.release_button(30, 5, 1001), self.ctx)
+            self.assertEqual(self.bot.restrict_chat_member.await_count, 4)
+            self.assertEqual(self.mem.state("pause_until"), STAMP + 60 + 1800)
+
+    async def test_focus_rejects_bad_input_foreign_chat_and_missing_rights(self):
+        for who, chat in ((20, -1234), (40, self.cfg.chat)):
+            msg = self.update(1, who, "/focus 2 часа", chat)
+            await self.app.command(msg, self.ctx)
+            msg.message.reply_text.assert_not_awaited()
+        invalid = self.update(2, 20, "/focus")
+        await self.app.command(invalid, self.ctx)
+        self.assertIn("/focus 30 минут", invalid.message.reply_text.await_args.args[0])
+        self.bot.get_chat_member.assert_not_awaited()
+        self.members[30].status = "administrator"
+        msg = self.update(3, 20, "/focus 2 часа")
+        await self.app.command(msg, self.ctx)
+        self.bot.restrict_chat_member.assert_not_awaited()
+        self.assertIn("Не удалось", msg.message.reply_text.return_value.edit_text.await_args.args[0])
+        self.assertEqual(self.mem.state("pause_message"), 0)
+        self.assertLessEqual(self.mem.state("pause_until"), STAMP)
+
+    async def test_focus_preserves_conflict_pause_and_its_release_rule(self):
+        await self.conversation(None)
+        await self.app.command(self.update(3, 30, "/focus 2 часа"), self.ctx)
+        await self.app.release(self.release_button(30, 4), self.ctx)
+        self.assertEqual(self.mem.state("pause_until"), STAMP + 300)
+        self.assertEqual(self.mem.state("pause_message"), 1002)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+
+    async def test_focus_requires_a_delivered_exit_button(self):
+        msg = self.update(1, 20, "/focus 30 минут")
+        msg.message.reply_text.side_effect = BadRequest("message not sent")
+        with self.assertRaises(BadRequest):
+            await self.app.command(msg, self.ctx)
+        self.bot.restrict_chat_member.assert_not_awaited()
+        self.assertEqual(self.mem.state("pause_until"), 0)
+
+    async def test_focus_rollback_keeps_the_exit_button_if_one_mute_remains(self):
+        def partial_mute(chat, uid, permissions, **kwargs):
+            if uid == 30 or permissions.can_send_messages:
+                raise BadRequest("failed")
+            return self.restrict(chat, uid, permissions, **kwargs)
+
+        self.bot.restrict_chat_member.side_effect = partial_mute
+        command = self.update(1, 20, "/focus 30 минут")
+        await self.app.command(command, self.ctx)
+        edited = command.message.reply_text.return_value.edit_text.await_args
+        self.assertIn("Не удалось подтвердить", edited.args[0])
+        self.assertEqual(edited.kwargs["reply_markup"].inline_keyboard[0][0].text, "Выйти из фокуса")
+        self.assertEqual(self.members[20].status, "restricted")
+        self.bot.restrict_chat_member.side_effect = self.restrict
+        await self.app.release(self.release_button(20, 2, 1001), self.ctx)
+        self.assertTrue(all(self.members[u].status == "member" for u in self.cfg.people))
+
+    async def test_partial_focus_exit_can_be_retried_without_restarting_moderation(self):
+        await self.app.command(self.update(1, 20, "/focus 2 часа"), self.ctx)
+        self.bot.restrict_chat_member.side_effect = [True, BadRequest("failed")]
+        click = self.release_button(20, 2, 1001)
+        await self.app.release(click, self.ctx)
+        click.callback_query.edit_message_text.assert_not_awaited()
+        await self.app.member_changed(self.manual_release(20, 3), self.ctx)
+        self.ai.screen.return_value = "Новый выпад"
+        await self.app.message(self.update(1005, 20, "Новый выпад"), self.ctx)
+        self.assertEqual(self.mem.state("pause_until"), STAMP + 7200)
+        self.bot.restrict_chat_member.side_effect = self.restrict
+        await self.app.release(self.release_button(30, 1006, 1001), self.ctx)
+        self.assertEqual(self.members[30].status, "member")
+        self.assertEqual(self.mem.state("pause_message"), 0)
 
     async def test_release_button_is_bound_to_current_pause_and_other_participant(self):
         calls = await self.conversation(None)

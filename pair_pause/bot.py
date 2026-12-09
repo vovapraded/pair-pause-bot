@@ -4,6 +4,7 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
+from enum import Enum
 from functools import partial
 
 import httpx
@@ -41,7 +42,12 @@ FEEDBACK = InlineKeyboardMarkup(
     ]
 )
 ADDRESS = re.compile(r"^\s*@(\w+)\b[\s,:!]*(.*)\Z", re.I | re.S)
+FOCUS_DURATION = re.compile(r"([0-9]{1,6})\s*(мин(?:ут[ауы]?|\.)?|ч(?:ас(?:а|ов)?|\.)?)", re.I)
+FOCUS_KEYBOARD = InlineKeyboardMarkup(
+    [[InlineKeyboardButton("Выйти из фокуса", callback_data="pause:release")]]
+)
 HELP = """Я помогаю взять паузу в споре.
+/focus 30 минут или /focus 2 часа — отключить сообщения для вас двоих. Выйти может каждый.
 /horoscope — время тихого гороскопа для двоих. Изменить его можно через /horoscope 09:30.
 /checkin — время вечернего опроса. Изменить: /checkin 22:45.
 /diary — запись за сегодня. Для просмотра и правки другого дня: /diary ДД.ММ.ГГГГ.
@@ -57,6 +63,21 @@ HELP = """Я помогаю взять паузу в споре.
 Досрочно снять паузу с обоих может тот, кому была адресована реплика.
 /quota — остаток бесплатной квоты AI и время обновления
 Свежие реплики для анализа обрабатывает Cloudflare Workers AI."""
+
+
+class MuteResult(Enum):
+    MUTED = "Ставлю чат на паузу"
+    UNAVAILABLE = "Предлагаю обоим сделать добровольную паузу"
+    UNCERTAIN = "Не удалось проверить общую паузу. Временное ограничение могло сохраниться"
+
+
+def focus_seconds(arg):
+    match = FOCUS_DURATION.fullmatch(arg)
+    if match:
+        seconds = int(match[1]) * (3600 if match[2].lower().startswith("ч") else 60)
+        if 60 <= seconds <= 366 * 86400:
+            return seconds
+    return 0
 
 
 def now():
@@ -112,6 +133,9 @@ class PairBot:
         arg = parts[1].strip() if len(parts) == 2 else ""
         if cmd in ("/help", "/start"):
             answer = HELP
+        elif cmd == "/focus":
+            await self.focus(msg, context.bot, arg, update.update_id)
+            return
         elif cmd == "/checkin":
             answer = self.diary.settings(arg)
         elif cmd == "/diary":
@@ -215,9 +239,8 @@ class PairBot:
 
     async def mute_pair(self, bot, chat_type, pause_until):
         cfg = self.cfg
-        soft = "Предлагаю обоим сделать добровольную паузу"
         if chat_type != "supergroup":
-            return soft
+            return MuteResult.UNAVAILABLE
         try:
             me, *members = await asyncio.gather(
                 *(bot.get_chat_member(cfg.chat, uid) for uid in (bot.id, *cfg.people))
@@ -227,9 +250,9 @@ class PairBot:
                 member.status != "member" and not is_our_mute(member, previous[uid])
                 for uid, member in zip(cfg.people, members, strict=True)
             ):
-                return soft
+                return MuteResult.UNAVAILABLE
         except TelegramError:
-            return soft
+            return MuteResult.UNAVAILABLE
         # Renew an existing mute last so a rejected renewal leaves its original expiry in place.
         original = {
             uid: previous[uid] if member.status == "restricted" else 0
@@ -239,34 +262,33 @@ class PairBot:
         try:
             for uid in sorted(cfg.people, key=original.get):
                 attempted.append(uid)
+                # Save the intended deadline before the request so release also works after a restart.
+                self.db.state_set(f"mute_{uid}", pause_until)
                 await self.set_mute(bot, uid, pause_until)
         except TelegramError as exc:
             # A network timeout may follow a successful server-side restriction.
             if isinstance(exc, (BadRequest, Forbidden, RetryAfter)):
-                attempted.pop()
+                rejected = attempted.pop()
+                self.db.state_set(f"mute_{rejected}", original[rejected])
             unresolved = False
             for uid in attempted:
                 try:
                     member = await bot.get_chat_member(cfg.chat, uid)
                     if is_our_mute(member, pause_until):
-                        # Telegram treats deadlines less than 30 seconds away as permanent.
-                        if now() < original[uid] <= now() + 30:
-                            self.db.state_set(f"mute_{uid}", pause_until)
-                            unresolved = True
-                            continue
-                        await self.set_mute(bot, uid, original[uid] if original[uid] > now() else 0)
+                        restored = original[uid] if original[uid] > now() else 0
+                        await self.set_mute(bot, uid, restored)
+                    else:
+                        restored = original[uid] if is_our_mute(member, original[uid]) else 0
+                    self.db.state_set(f"mute_{uid}", restored)
                 except TelegramError:
-                    self.db.state_set(f"mute_{uid}", pause_until)
                     unresolved = True
-            return (
-                "Не удалось проверить общую паузу. Временное ограничение могло сохраниться"
-                if unresolved
-                else soft
-            )
-        self.db.set_states(**{f"mute_{uid}": pause_until for uid in cfg.people})
-        return "Ставлю чат на паузу"
+            return MuteResult.UNCERTAIN if unresolved else MuteResult.UNAVAILABLE
+        return MuteResult.MUTED
 
     async def set_mute(self, bot, uid, deadline):
+        if deadline and deadline - now() <= 35:
+            # Telegram would turn a deadline under 30 seconds into a permanent restriction.
+            raise BadRequest("Too little time left for a temporary restriction")
         opts = {"until_date": datetime.fromtimestamp(deadline, timezone.utc)} if deadline else {}
         await bot.restrict_chat_member(
             self.cfg.chat,
@@ -275,6 +297,51 @@ class PairBot:
             use_independent_chat_permissions=True,
             **opts,
         )
+
+    async def focus(self, msg, bot, arg, update_id):
+        seconds = focus_seconds(arg)
+        if not seconds:
+            await msg.reply_text(
+                "Укажи длительность целым числом минут или часов, от 1 минуты до 366 дней. "
+                "Например, /focus 2 часа или /focus 30 минут."
+            )
+            return
+        async with self.pause_lock:
+            if msg.message_id <= self.db.state("focus_command"):
+                return
+            current = now()
+            if self.db.state("pause_until") > current or any(
+                self.db.state(f"mute_{uid}") > current for uid in self.cfg.people
+            ):
+                await msg.reply_text("Сейчас уже идёт пауза. После неё можно начать новый фокус.")
+                return
+            deadline = current + seconds
+            end = datetime.fromtimestamp(deadline, self.cfg.zone).strftime("%H:%M (%d.%m.%Y)")
+            # Publish the exit button before restricting either participant.
+            announcement = await msg.reply_text(f"🎯 Включаю фокус до {end}.", reply_markup=FOCUS_KEYBOARD)
+            self.db.set_states(
+                pause_until=deadline,
+                pause_message=announcement.message_id,
+                pause_is_focus=1,
+                pause_trigger_update=update_id,
+                release_update=0,
+                focus_command=msg.message_id,
+            )
+            result = await self.mute_pair(bot, msg.chat.type, deadline)
+            if result is MuteResult.UNAVAILABLE:
+                self.reopen_pause(now(), update_id)
+                self.db.state_set("pause_message", 0)
+                await announcement.edit_text(
+                    "Не удалось включить фокус. Нужна супергруппа, где вы оба обычные участники "
+                    "и у бота есть право ограничивать участников."
+                )
+                return
+            text = (
+                f"🎯 Фокус до {end}. Каждый из вас может завершить его для обоих."
+                if result is MuteResult.MUTED
+                else "Не удалось подтвердить мут у обоих. Если ограничение осталось, нажмите кнопку выхода."
+            )
+            await announcement.edit_text(text, reply_markup=FOCUS_KEYBOARD)
 
     async def feedback(self, update, context):
         query = update.callback_query
@@ -310,7 +377,11 @@ class PairBot:
                 or is_our_mute(new, deadline)
             ):
                 return
-            if can_speak(new) and deadline == self.db.state("pause_until"):
+            if (
+                not self.db.state("pause_is_focus")
+                and can_speak(new)
+                and deadline == self.db.state("pause_until")
+            ):
                 self.reopen_pause(stamp, update.update_id)
             self.db.state_set(f"mute_{uid}", 0)
 
@@ -329,7 +400,8 @@ class PairBot:
             ):
                 await query.answer("Эта пауза уже закончилась.")
                 return
-            if uid == self.db.state("pause_author"):
+            focus = self.db.state("pause_is_focus")
+            if not focus and uid == self.db.state("pause_author"):
                 await query.answer("Снять эту паузу может второй участник.", show_alert=True)
                 return
             failed = False
@@ -340,7 +412,8 @@ class PairBot:
                     member = await context.bot.get_chat_member(self.cfg.chat, person)
                     if is_our_mute(member, deadline):
                         await self.set_mute(context.bot, person, 0)
-                        self.reopen_pause(current, update.update_id)
+                        if not focus:
+                            self.reopen_pause(current, update.update_id)
                     self.db.state_set(f"mute_{person}", 0)
                 except TelegramError:
                     failed = True
@@ -351,8 +424,12 @@ class PairBot:
                 return
             self.reopen_pause(current, update.update_id)
             self.db.state_set("pause_message", 0)
-        await query.answer("Пауза закончена.")
-        await query.edit_message_reply_markup(reply_markup=FEEDBACK)
+        if focus:
+            await query.answer("Фокус завершён.")
+            await query.edit_message_text("Фокус завершён досрочно.")
+        else:
+            await query.answer("Пауза закончена.")
+            await query.edit_message_reply_markup(reply_markup=FEEDBACK)
 
     async def start_pause(self, msg, bot, latest, cue, update_id):
         async with self.pause_lock:
@@ -374,6 +451,7 @@ class PairBot:
                 uid = msg.from_user.id
                 if (
                     current >= deadline
+                    or self.db.state("pause_is_focus")
                     or latest.get("edited_at") is not None
                     or not announcement
                     or msg.message_id <= announcement
@@ -392,6 +470,7 @@ class PairBot:
                 pause_until=pause_until,
                 pause_message=0,
                 pause_author=msg.from_user.id,
+                pause_is_focus=0,
                 pause_trigger_update=update_id,
                 release_update=0,
             )
@@ -402,7 +481,7 @@ class PairBot:
             )
             keyboard = InlineKeyboardMarkup([*FEEDBACK.inline_keyboard, [button]])
             announcement = await msg.reply_text(
-                f"⏸ {state} на {self.cfg.pause} мин.", reply_markup=keyboard
+                f"⏸ {state.value} на {self.cfg.pause} мин.", reply_markup=keyboard
             )
             self.db.record_pause(announcement.message_id, cue)
             self.db.state_set("pause_message", announcement.message_id)
@@ -563,6 +642,7 @@ def main():
             await app.bot.set_my_commands(
                 [
                     ("help", "Как работает бот"),
+                    ("focus", "Отключить сообщения для двоих на заданное время"),
                     ("horoscope", "Время ежедневного гороскопа для двоих"),
                     ("translate", "Сказать следующую фразу нежнее"),
                     ("summary", "Итоги дня по переписке"),
@@ -598,7 +678,7 @@ def main():
     target = filters.Chat(cfg.chat) & filters.User(cfg.people)
     app.add_handler(
         CommandHandler(
-            ["translate", "horoscope", "checkin", "diary", "kittens"],
+            ["focus", "translate", "horoscope", "checkin", "diary", "kittens"],
             partial(handlers.command, dispatch=True),
             filters=target & filters.UpdateType.MESSAGE,
         )
