@@ -39,11 +39,13 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
             response({"result": {"data": [vector(0), vector(1)]}}),
             response({"result": {"data": [vector(1)]}}),
             response({"result": {"data": [vector(1)]}}),
+            response({"result": {"data": [vector(1)]}}),
         ]
         await self.index.index(self.index.pending())
         self.assertFalse(self.index.pending())
         self.assertEqual(await self.index.search(["лепка"], 0, 21), [[1, 2]])
         self.assertEqual(await self.index.search(["лепка"], 11, 21), [[2]])
+        self.assertEqual(await self.index.search(["лепка"], 0, 21, actor="B"), [[2]])
         self.db.add_message(1, "A", 10, "Передумала", 30, edited_at=30)
         self.assertEqual([r["id"] for r in self.index.pending()], [1])
         self.assertEqual([r["kind"] for r in memories(self.db.db, 0, 21, "A")], ["change"])

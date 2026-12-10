@@ -33,7 +33,7 @@ async def embed(ai, texts):
         raise InvalidAnswer("invalid embedding batch") from exc
 
 
-def nearest(path, start, end, queries, limit=48):
+def nearest(path, start, end, queries, limit=48, *, actor=None):
     vectors = queries.astype(np.float32)
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
     best = [[] for _ in vectors]
@@ -41,7 +41,8 @@ def nearest(path, start, end, queries, limit=48):
     try:
         rows = db.execute(
             """SELECT v.id,v.vec FROM bge_m3 v JOIN history h ON h.id=v.id
-               WHERE h.stamp>=? AND h.stamp<? AND length(v.vec)=?""", (start, end, DIM)
+               WHERE h.stamp>=? AND h.stamp<? AND length(v.vec)=?
+                 AND (? IS NULL OR h.actor=?)""", (start, end, DIM, actor, actor)
         )
         while batch := rows.fetchmany(512):
             matrix = np.frombuffer(b"".join(r[1] for r in batch), dtype=np.int8)
@@ -63,7 +64,7 @@ class SemanticIndex:
         self.db, self.ai = db, ai
         self.enabled = getattr(cfg, "semantic_search", False)
 
-    async def search(self, queries, start, end):
+    async def search(self, queries, start, end, *, actor=None):
         if not self.enabled or not self.db.db.execute("SELECT 1 FROM bge_m3 LIMIT 1").fetchone():
             return []
         try:
@@ -71,7 +72,7 @@ class SemanticIndex:
             if not texts:
                 return []
             vectors = await asyncio.wait_for(embed(self.ai, texts), timeout=12)
-            return await asyncio.to_thread(nearest, self.db.path, start, end, vectors)
+            return await asyncio.to_thread(nearest, self.db.path, start, end, vectors, actor=actor)
         except DailyQuotaExceeded:
             raise
         except (httpx.HTTPError, InvalidAnswer, asyncio.TimeoutError, sqlite3.Error) as exc:

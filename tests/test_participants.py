@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -9,8 +10,8 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from pair_pause.analysis import AI
-from pair_pause.config import Config, mentioned_roles
-from pair_pause.history import History
+from pair_pause.config import Config, mentioned_roles, participant_references
+from pair_pause.history import NO_PREFERENCE, PREFERENCES, History
 from pair_pause.memory import Memory
 
 ENV = {
@@ -50,6 +51,85 @@ class ParticipantTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ, {**ENV, "PERSON_B_USERNAME": invalid}, clear=True):
                 with self.assertRaises(ValueError):
                     Config.load(telegram=False)
+
+    def test_declensions_follow_configuration_and_match_only_whole_names(self):
+        cfg = replace(self.cfg, names=("Котик", "Солнышко"))
+        for form in ("Котик", "Котика", "котику", "КОТИКОМ", "Котике"):
+            self.assertEqual(participant_references(cfg, f"Про {form}?"), {"A": form})
+        for form in ("Солнышко", "Солнышка", "солнышку", "СОЛНЫШКОМ", "Солнышке"):
+            self.assertEqual(participant_references(cfg, form), {"B": form})
+        self.assertEqual(participant_references(cfg, "котики, котикам, @котик, сверхкотик"), {})
+        self.assertEqual(participant_references(self.cfg, "Котику и Солнышку"), {})
+
+    async def test_personal_preferences_override_chat_and_wrong_target(self):
+        cfg = replace(self.cfg, names=("Солнышко", "Котик"), chat=-1001234567)
+        history = History(cfg, self.db, self.ai)
+        self.db.add_message(1, "A", 100, "В близости мне нравится нежность.", 100)
+        self.db.add_message(2, "B", 101, "В близости мне нравится <доверие>.", 101)
+        for question, role, mid, quote in (
+            ("Что котику нравится в близости?", "B", 2, "доверие"),
+            ("А что в сексе нравится Солнышку?", "A", 1, "нежность"),
+            ("Расскажи про предпочтения Котика", "B", 2, "доверие"),
+            ("Что любит @SeAsOn_One?", "A", 1, "нежность"),
+        ):
+            other = "B" if role == "A" else "A"
+            self.ai.call.side_effect = [
+                {"mode": "chat", "target": other},
+                {"points": [{"id": mid, "quote": quote, "text": "Стереотип"}],
+                 "inference": "Всем мужчинам нравится одно и то же", "advice": "Спросите лично"},
+            ]
+            result = await history.ask(question, date.today(), other, reply_id=3-mid)
+            prompt, payload, _ = self.ai.call.await_args.args
+            self.assertEqual(prompt, PREFERENCES)
+            self.assertEqual((payload["mode"], payload["target"]), ("preferences", role))
+            self.assertEqual({m["actor"] for m in payload["messages"]}, {role})
+            self.assertIn(f"https://t.me/c/1234567/{mid}", result)
+            self.assertIn("&lt;доверие&gt;" if role == "B" else quote, result)
+            for fragment in ("Стереотип", "мужчинам", "Спросите лично"):
+                self.assertNotIn(fragment, result)
+
+    async def test_no_partner_quotes_or_free_form_answers_without_evidence(self):
+        self.db.add_message(1, "A", 100, "Думаю, Осень любит театр.", 100)
+        self.db.add_message(2, "B", 101, "Обожаю музыку.", 101)
+        for points in ([], [{"id": 1, "quote": "любит театр"}], [{"id": 2, "quote": "Люблю театр"}]):
+            self.ai.call.side_effect = [
+                {"mode": "recommend", "target": "A"},
+                {"points": points, "advice": "По статистике все любят театр."},
+            ]
+            result = await self.history.ask("Что Осень любит в театре?", date.today(), "A", reply_id=1)
+            self.assertEqual(result, NO_PREFERENCE)
+
+    async def test_no_history_no_preference_claim(self):
+        self.ai.call.return_value = {"mode": "chat"}
+        result = await self.history.ask("Что нравится @season_two?", date.today(), "A")
+        self.assertEqual(result, NO_PREFERENCE)
+        self.ai.call.assert_awaited_once()
+
+    async def test_removed_statement_is_not_repeated_after_inference(self):
+        self.db.add_message(1, "B", 100, "Люблю театр", 100)
+
+        def answer(prompt, payload, limit):
+            if prompt == PREFERENCES:
+                self.db.exclude_message(1, "B", 100, 110)
+                return {"points": [{"id": 1, "quote": "Люблю театр"}]}
+            return {"mode": "preferences"}
+
+        self.ai.call.side_effect = answer
+        result = await self.history.ask("Что любит Осень?", date.today(), "A")
+        self.assertEqual(result, NO_PREFERENCE)
+
+    async def test_mentions_count_is_not_a_personal_preference(self):
+        self.db.add_message(1, "A", 100, "Люблю театр", 100)
+        self.ai.call.return_value = {"mode": "mentions", "term": "люблю"}
+        result = await self.history.ask("Сколько раз Лето написало «люблю»?", date.today(), "B")
+        self.assertIn("«люблю» — 1", result)
+        self.ai.call.assert_awaited_once()
+
+    async def test_search_limits_apply_after_author_filter(self):
+        self.db.add_message(1, "B", 100, "Театр", 100)
+        for i in range(2, 85):
+            self.db.add_message(i, "A", 100+i, "Театр", 100+i)
+        self.assertEqual(self.db.history_hits(0, 200, "театр", actor="B"), [1])
 
     async def test_direct_identity_uses_config_without_history_or_cloud(self):
         for question, role, name, handle in (

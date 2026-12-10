@@ -182,7 +182,7 @@ class Memory:
             "SELECT COUNT(*) FROM history WHERE stamp>=? AND stamp<? AND text!=''", (start, end)
         ).fetchone()[0]
 
-    def history_hits(self, start, end, query):
+    def history_hits(self, start, end, query, *, actor=None):
         tokens = search_tokens(query)
         if not tokens:
             return []
@@ -190,8 +190,9 @@ class Memory:
             row[0] for row in self.db.execute(
                 """SELECT h.id FROM history_search JOIN history h ON h.id=history_search.rowid
                    WHERE history_search MATCH ? AND h.stamp>=? AND h.stamp<?
+                     AND (? IS NULL OR h.actor=?)
                    ORDER BY rank,h.stamp DESC,h.id DESC LIMIT 48""",
-                (" OR ".join(tokens), start, end),
+                (" OR ".join(tokens), start, end, actor, actor),
             )
         ]
 

@@ -23,6 +23,21 @@ def mentioned_roles(cfg, text):
     return {role: nick for role, nick in zip("AB", handles, strict=True) if nick.casefold() in mentions}
 
 
+def participant_references(cfg, text):
+    """Resolve whole words and handles, always relative to the configured roles."""
+    forms = {
+        "котик": r"котик(?:а|у|ом|е)?",
+        "солнышко": r"солнышк(?:о|а|у|ом|е)",
+    }
+    found = mentioned_roles(cfg, text)
+    for role, name in zip("AB", cfg.names, strict=True):
+        pattern = forms.get(name.casefold(), re.escape(name))
+        match = re.search(rf"(?<![\w@]){pattern}(?!\w)", text, re.I)
+        if match:
+            found[role] = match[0]
+    return found
+
+
 @dataclass(frozen=True)
 class Config:
     chat: int
