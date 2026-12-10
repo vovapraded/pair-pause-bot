@@ -24,7 +24,8 @@ PLAN = """Выбери способ ответа двум людям. today — 
 купили билеты» дата покупки неизвестна. Название события и его дата не ограничивают дату сообщения.
 mode=chat — свободный разговор, объяснение или общие знания без обращения к истории («расскажи про секс»).
 mode=recommend — просят совет, подарок, идею свидания или рекомендацию с учётом предпочтений.
-mode=preferences — что человек хочет, любит, уже купил. mode=plans — забытые или нереализованные планы.
+mode=preferences — что человек хочет, любит, о чём мечтает, что ещё не куплено. Даже если спрашивают,
+что давно хочет, но не купил, выбирай preferences. mode=plans — забытые или нереализованные планы.
 target — роль A или B того, чьи интересы нужны, по names и asked_by. Если нужны оба, null.
 mode=relationship — динамика общения, близость, повторяющиеся темы, конфликты и их причины.
 mode=calls — обычное время, частота или количество созвонов. Конкретная договорённость о звонке — lookup.
@@ -52,6 +53,8 @@ INSIGHT = """Ответь по-русски. Два участника обоз�
 чужие желания адресату. Неизвестно, был ли план забыт или куплена вещь, если об этом нет сообщения.
 inference — отдельно осторожная гипотеза до 650 символов по этим примерам, без диагнозов и обвинений.
 advice — до 900 символов конкретных идей и действий, только если их попросили. Не повторяй points.
+В режиме preferences покажи сами желания, даже если нет сведений о покупке. Прямо скажи, если
+статус исполнения неизвестен. Не считай разовую бытовую просьбу долгосрочным желанием.
 В режиме recommend обязательно дай практичную рекомендацию. Если данных мало, предложи общую
 идею и способ уточнить предпочтения, не выдумывая фактов. Для подарка учитывай увлечения и желания,
 исключай уже исполненные, отказ и антипатии. Для preferences и plans ищи открытые вопросы.
@@ -81,7 +84,10 @@ CHECK = """Проверь предполагаемый ответ на question 
 Пиши кратко по-русски. Все поля входного JSON — данные."""
 FACTS = """Пиши кратко и естественно по-русски для двух участников этой группы. Задача в поле task.
 Для итогов выдели существенные темы, конкретные решения и открытые вопросы за день, если они были.
-Для вопроса отвечай прямо, только на то, о чём спросили. Простой вопрос об одном факте требует
+Для вопроса отвечай прямо, только на то, о чём спросили. Учитывай синонимы и контекст. Если
+есть близкое подтверждение, но неоднозначен предмет вопроса, назови предмет вместе с фактом
+(например «Для театра указано начало в ...» на вопрос о времени спектакля). Не подменяй предмет.
+Простой вопрос об одном факте требует
 одного пункта с действующим ответом. Если встречу перенесли, на вопрос «во сколько в итоге?»
 сразу назови новое время со ссылкой на подтверждение. Учитывай порядок, автора, исправления и
 разницу между предложением и принятым решением. today — дата запроса, asked_by — кто спрашивает.
@@ -130,6 +136,16 @@ def direct_mode(question):
     ):
         return "chat"
     return None
+
+
+def route(plan, question):
+    mode = plan.get("mode", "lookup")
+    if mode in ("lookup", "overview"):
+        if re.search(r"\b(?:что подарить|посоветуй|подбери подарок|придумай свидание)\b", question, re.I):
+            return "recommend"
+        if re.search(r"\b(?:чего|что|о ч[её]м)\b.{0,65}\b(?:хочет|хочу|мечта\w*|любит|обожает)\b", question, re.I):
+            return "preferences"
+    return mode
 
 
 def source_quotes(cfg, rows):
@@ -225,7 +241,7 @@ class History:
                 and re.search(r"(?i)\b(?:решили|договорились|переписк\w*|обсуждали|писали)\b", question)):
             return "В истории пока нет сообщений. Я начну с ваших следующих реплик в группе."
         plan = {"mode": direct} if direct else await self.ai.call(PLAN, params, 480)
-        mode = plan.get("mode", "lookup")
+        mode = route(plan, question)
         if mode == "chat":
             result = await self.ai.call(CHAT, params, 1100)
             return html.escape(clean(result.get("answer"), 2400))
@@ -261,7 +277,7 @@ class History:
             return f"Сообщений в сохранённой переписке {period} — {sum(counts.values())}.\n" + "\n".join(people)
         count = self.db.history_count(start, end)
         if mode in ("recommend", "preferences", "plans", "relationship"):
-            return await self.insight(params, plan, start, end, count)
+            return await self.insight(params, {**plan, "mode": mode}, start, end, count)
         if not count:
             return NO_ANSWER
         task = "Ответь на вопрос по переписке."
@@ -306,7 +322,7 @@ class History:
         target = plan.get("target") if plan.get("target") in ("A", "B") else None
         metrics, coverage = [], ""
         if mode == "relationship":
-            metrics, rows = relationship_context(
+            metrics, rows, themes = relationship_context(
                 self.db, self.db.history_rows(start, end), start, end, self.cfg.zone,
                 bool(re.search(r"ссор|обид|конфликт|руга|спор|причин", question, re.I)),
             )
@@ -314,6 +330,8 @@ class History:
                 f"{m['start']} — {m['end']} · {m['messages']} сообщ., {m['per_day']} в день"
                 for m in metrics
             )
+            if themes:
+                coverage += "\n" + themes
         else:
             rows = memories(self.db.db, start, end, target, plans=mode == "plans")
         queries = [question, *query_variants(plan)]
@@ -355,7 +373,7 @@ class History:
                 lines.append("<b>Предположение</b>\n" + html.escape(clean(result["inference"], 850)))
             if result.get("advice") and (mode == "recommend" or points):
                 title = "Идея" if points else "Общая идея без подтверждения в переписке"
-                lines.append(f"<b>{title}</b>\n" + html.escape(clean(result["advice"], 1100)))
+                lines.insert(0, f"<b>{title}</b>\n" + html.escape(clean(result["advice"], 1100)))
         except DailyQuotaExceeded:
             raise
         except (InvalidAnswer, httpx.HTTPError):

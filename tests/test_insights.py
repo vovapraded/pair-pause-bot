@@ -93,6 +93,29 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("эпизодов — 0", result)
         self.assertIn("00–01", result)
 
+    async def test_agreement_and_gap_are_a_separate_estimate_not_a_call(self):
+        for i, reply in enumerate(("Давай!", "Нет", "Да, но через час", "Не могу", "Ок?")):
+            t = i * 86400 + 22 * 3600
+            self.add(10*i + 1, "Созвонимся?", t)
+            self.add(10*i + 2, reply, t + 40, actor="B")
+            self.add(10*i + 3, "До завтра", t + 1200)
+        answer = await self.history.ask("Во сколько мы обычно созваниваемся?", DAY, "B")
+        self.assertIn("22–23 ч (1)", answer)
+        self.assertIn("эпизодов — 0", answer)
+        self.assertIn("не доказывает", answer)
+        self.assertIn("123456/2", answer)
+
+    async def test_old_wishes_do_not_require_proof_of_absence_of_purchase(self):
+        self.add(1, "Давно хочу попробовать гончарное дело")
+        self.ai.call.side_effect = [
+            {"mode": "lookup", "target": "A"},
+            {"points": [{"id": 1, "quote": "Давно хочу", "text": "Хотелось попробовать керамику."}],
+             "inference": "Не знаю, получилось ли."},
+        ]
+        answer = await self.history.ask("Что Солнце давно хочет, но пока себе не купила?", DAY, "B")
+        self.assertEqual(self.ai.call.await_args.args[1]["mode"], "preferences")
+        self.assertIn("Не знаю", answer)
+
     async def test_mentions_counts_whole_words_not_search_top_k(self):
         self.ai.call.return_value = {"mode": "mentions", "term": "чай"}
         for i in range(150):
@@ -103,7 +126,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_trends_use_whole_period_metrics_and_identify_examples(self):
         for i in range(1000):
-            self.add(i + 1, "Ты опять обиделась" if i == 251 else "Дела", i * 700)
+            self.add(i + 1, "Ты опять обиделась из-за планов" if i == 251 else "Дела", i * 700)
         self.ai.call.side_effect = [
             {"mode": "relationship"},
             {"points": [{"text": "Звучала обида", "quote": "обиделась", "id": 252}],
@@ -115,6 +138,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(payload["metrics"]), 2)
         self.assertTrue({1, 252, 1000}.issubset({m["id"] for m in payload["messages"]}))
         self.assertIn("из 1000", answer)
+        self.assertIn("время и планы (1)", answer)
         self.assertIn("Предположение", answer)
 
     async def test_semantic_only_candidate_and_timeout_at_verification(self):

@@ -26,10 +26,30 @@ AFTER = re.compile(
 )
 DIAL = re.compile(r"^(?:я |я тебе |тебе |уже |сейчас |щас |вс[её] )*(?:набираю|звоню|перезваниваю)(?: тебе)?[ .!❤️]*$")
 CLOCK = re.compile(r"\b(?:в|с|около)\s*([01]?\d|2[0-3])(?:[:.]([0-5]\d))?(?![:.]\d)\b")
+PROPOSAL = re.compile(
+    r"\b(?:созвонимся|созвониться|созваниваемся|созваниваться|позвонить|позвонишь|набери|"
+    r"(?:давай|го|можем|хочешь|можно|сейчас|щас) (?:на )?созвон)\b|^созвон[?! ]*$"
+)
+DEFERRED = re.compile(
+    r"\b(?:не|нет|потом|завтра|через|позже|попозже|после|до|вечером|утром|когда|"
+    r"минут\w*|час\w*|отмен\w*|устал\w*|занят\w*|сможем позже|неудобно|работ\w*|"
+    r"мам\w*|пап\w*|друз\w*|коллег\w*)\b|\b(?:с|со) (?!тобой\b)[а-яё]+"
+)
+ACCEPT = re.compile(
+    r"^(?:да+|давай+|го+|ок(?:ей)?|ага+|хорошо|конечно|готова?|сейчас|щас|могу|можно|набирай|звони)\b"
+)
 CONFLICT = re.compile(
     r"\b(?:ссор\w*|поссор\w*|ругаем\w*|поруг\w*|конфликт\w*|обид\w*|извини\w*|злишь\w*|"
     r"мне больно|меня задел\w*|ты опять|ты никогда|не слышишь|не понимаешь|претензи\w*)\b", re.I
 )
+TOPICS = {
+    "звонки": CALL,
+    "ответы и ожидание": re.compile(r"\b(?:игнор\w*|молч\w*|ответи\w*|отвеча\w*|жду|ждал[аи]?|прочита\w*)\b"),
+    "время и планы": re.compile(r"\b(?:опозд\w*|перенос\w*|перенес\w*|план\w*|предупре\w*|договор\w*|отмен\w*)\b"),
+    "работа и учёба": re.compile(r"\b(?:работ\w*|уч[её]б\w*|экзамен\w*|дедлайн\w*|универ\w*)\b"),
+    "деньги": re.compile(r"\b(?:деньг\w*|зарплат\w*|бюджет\w*|потрат\w*|дорого|расход\w*)\b"),
+    "доверие": re.compile(r"\b(?:ревну\w*|ревност\w*|обман\w*|довер\w*|соврал\w*|вр[её]шь)\b"),
+}
 
 
 def link(cfg, mid, when):
@@ -43,14 +63,38 @@ def histogram(hours):
     return ", ".join(f"{hour:02d}–{(hour + 1) % 24:02d} ч ({n})" for hour, n in counts.most_common(4))
 
 
+def agreed_now(rows, i, text):
+    """Look for a nearby positive reply followed by a gap. Neither proves a call."""
+    if not PROPOSAL.search(text) or DEFERRED.search(text) or CLOCK.search(text):
+        return None
+    proposal = rows[i]
+    accepted = None
+    for j in range(i + 1, min(i + 10, len(rows) - 1)):
+        row = rows[j]
+        if row["stamp"] - proposal["stamp"] > 7 * 60:
+            break
+        reply = row["text"].strip().casefold()
+        if DEFERRED.search(reply) or CLOCK.search(reply):
+            return None
+        if row["actor"] != proposal["actor"] and ACCEPT.match(reply) and "?" not in reply:
+            accepted = row
+        gap = rows[j + 1]["stamp"] - row["stamp"]
+        if gap >= 300:
+            return accepted if gap <= 3 * 3600 else None
+    return None
+
+
 def call_report(rows, cfg):
     mentions = 0
-    events, attempts = [], []
-    for row in rows:
+    events, attempts, agreements = [], [], []
+    for i, row in enumerate(rows):
         text = " ".join(row["text"].lower().split())
         if not CALL.search(text):
             continue
         mentions += 1
+        accepted = agreed_now(rows, i, text)
+        if accepted and (not agreements or accepted["stamp"] - agreements[-1]["stamp"] > 45 * 60):
+            agreements.append(accepted)
         if EXCLUDE.search(text):
             continue
         stamp = row["stamp"]
@@ -77,12 +121,23 @@ def call_report(rows, cfg):
         events.append({"id": row["id"], "when": when, "last": stamp, "hour": hour})
 
     hours = [e["hour"] for e in events if e["hour"] is not None]
+    proxies = [r for r in agreements if not any(abs(r["stamp"] - e["last"]) <= 45 * 60 for e in events)]
+    approximate = [datetime.fromtimestamp(r["stamp"], cfg.zone).hour for r in proxies]
     if hours:
         result = "Оценка времени созвонов по переписке — " + histogram(hours) + "."
         if len(hours) < 3 or max(Counter(hours).values()) == 1:
             result += " Устойчивого привычного времени по этим данным не видно."
-    else:
+    elif not approximate:
         result = "Надёжно определить обычное время созвонов по переписке не получилось."
+    else:
+        result = "Точного времени звонков нет. Ориентир по договорённостям созвониться сразу"
+    if approximate:
+        if hours:
+            result += "\nОтдельно договорённости созвониться сразу"
+        result += (
+            f" — {histogram(approximate)}. Таких эпизодов — {len(proxies)}. "
+            "После согласия в чате была пауза от 5 минут до 3 часов. Это не доказывает, что звонок состоялся."
+        )
     result += (
         f"\nПросмотрено сообщений — {len(rows)}, упоминаний — {mentions}. "
         f"Похожих на состоявшийся разговор эпизодов — {len(events)}, с оценкой времени — {len(hours)}."
@@ -91,10 +146,13 @@ def call_report(rows, cfg):
         result += f"\nОтдельно реплики о наборе номера — {histogram(t.hour for t in attempts)}. Это ещё не подтверждение разговора."
     result += (
         f"\n<i>Время по {html.escape(cfg.zone.key)}. Системных записей звонков нет. "
-        "Учитываю явное время или близкие сообщения о начале разговора. Предложения исключены.</i>"
+        "Предложения без согласия в оценку не входят.</i>"
     )
-    if events:
-        result += "\nПримеры — " + ", ".join(link(cfg, e["id"], e["when"]) for e in spread(events, 3))
+    examples = [(e["id"], e["when"]) for e in events if e["hour"] is not None]
+    if not examples:
+        examples = [(r["id"], datetime.fromtimestamp(r["stamp"], cfg.zone)) for r in proxies]
+    if examples:
+        result += "\nПримеры — " + ", ".join(link(cfg, *pair) for pair in spread(examples, 3))
     return result
 
 
@@ -123,11 +181,17 @@ def relationship_context(db, rows, start, end, zone, conflicts):
     metrics = []
     samples = {}
     episodes = []
-    for row in rows:
+    topics = Counter()
+    for index, row in enumerate(rows):
         if conflicts and CONFLICT.search(row["text"]) and (
             not episodes or row["stamp"] - episodes[-1]["stamp"] > 3600
         ):
             episodes.append(row)
+            nearby = " ".join(
+                r["text"].casefold() for r in rows[max(0, index - 6):index + 7]
+                if abs(r["stamp"] - row["stamp"]) <= 15 * 60
+            )
+            topics.update(topic for topic, pattern in TOPICS.items() if pattern.search(nearby))
     for lo, hi in ([(first, last)] if first == last else [(first, middle - timedelta(days=1)), (middle, last)]):
         part = [r for r in rows if lo <= datetime.fromtimestamp(r["stamp"], zone).date() <= hi]
         counts = Counter(row["actor"] for row in part)
@@ -139,4 +203,10 @@ def relationship_context(db, rows, start, end, zone, conflicts):
             samples.update((m["id"], m) for m in db.history_context(r["id"], start, end, radius=2))
     for r in spread(episodes, 18):
         samples.update((m["id"], m) for m in db.history_context(r["id"], start, end, radius=3))
-    return metrics, list(samples.values())
+    context = ""
+    if conflicts and episodes:
+        context = f"Фрагментов с признаками разногласий — {len(episodes)}."
+        if topics:
+            labels = ", ".join(f"{label} ({n})" for label, n in topics.most_common(3))
+            context += f" Темы рядом с такими репликами — {labels}. Совпадение по теме не доказывает причину."
+    return metrics, list(samples.values()), context
