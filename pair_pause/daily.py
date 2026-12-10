@@ -56,6 +56,7 @@ class DailySchedule:
         )
 
     async def send_once(self, bot, local, **kwargs):
+        """Return False only when Telegram definitely rejected the message."""
         # A timeout may follow a successful send. Claim before contacting Telegram.
         key = f"{self.name}_day"
         self.db.state_set(key, local.date().toordinal())
@@ -68,8 +69,10 @@ class DailySchedule:
                 delay = delay.total_seconds()
             self.retry_after = local.timestamp() + max(300, delay)
             LOG.warning("%s delivery rejected (%s)", self.name, type(exc).__name__)
+            return False
         except TelegramError as exc:
             LOG.warning("%s delivery unconfirmed (%s)", self.name, type(exc).__name__)
+        return True
 
     async def run(self, bot):
         while True:

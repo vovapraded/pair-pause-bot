@@ -49,6 +49,8 @@ class Memory:
             CREATE TABLE IF NOT EXISTS translation_drafts (id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS delivered_advice (
                 id INTEGER PRIMARY KEY, fingerprints TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS delivered_horoscopes (
+                day INTEGER PRIMARY KEY, forecast TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pause_feedback (
                 message_id INTEGER PRIMARY KEY, cue TEXT NOT NULL, vote_a INTEGER, vote_b INTEGER);
         """)
@@ -254,6 +256,22 @@ class Memory:
             for row in self.db.execute("SELECT fingerprints FROM delivered_advice")
             for key in json.loads(row[0])
         }
+
+    def previous_horoscopes(self):
+        rows = self.db.execute("SELECT forecast FROM delivered_horoscopes ORDER BY day DESC")
+        return [row[0] for row in rows]
+
+    def remember_horoscope(self, day, forecast):
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO delivered_horoscopes VALUES (?,?)", (day.toordinal(), forecast)
+            )
+            self.db.execute("""DELETE FROM delivered_horoscopes WHERE day NOT IN
+                            (SELECT day FROM delivered_horoscopes ORDER BY day DESC LIMIT 60)""")
+
+    def forget_horoscope(self, day):
+        with self.db:
+            self.db.execute("DELETE FROM delivered_horoscopes WHERE day=?", (day.toordinal(),))
 
     def record_pause(self, message_id, cue):
         with self.db:
