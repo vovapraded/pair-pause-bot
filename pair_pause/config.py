@@ -18,6 +18,7 @@ class Config:
     model: str
     account: str = ""
     analytics_key: str = ""
+    semantic_search: bool = False
 
     @classmethod
     def load(cls, *, telegram: bool = True):
@@ -42,6 +43,7 @@ class Config:
             "@cf/google/gemma-4-26b-a4b-it",
             account,
             os.getenv("CF_ANALYTICS_TOKEN", ""),
+            os.getenv("SEMANTIC_SEARCH") == "1",
         )
 
     def author(self, user_id: int) -> str | None:

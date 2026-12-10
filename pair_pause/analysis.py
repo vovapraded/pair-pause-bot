@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import re
@@ -106,11 +107,32 @@ class AI:
     def __init__(self, client: httpx.AsyncClient, cfg):
         self.client, self.cfg = client, cfg
 
+    async def post(self, url, body, *, patient=True):
+        for attempt in range(2):
+            try:
+                result = await self.client.post(
+                    url, headers={"Authorization": "Bearer " + self.cfg.ai_key},
+                    json=body, timeout=httpx.Timeout(60 if patient else 25, connect=8),
+                )
+                if rejects_daily_quota(result):
+                    raise DailyQuotaExceeded(
+                        "Daily neuron allowance exhausted", request=result.request, response=result
+                    )
+                result.raise_for_status()
+                return result
+            except httpx.HTTPStatusError as exc:
+                if (not patient or attempt or isinstance(exc, DailyQuotaExceeded)
+                        or exc.response.status_code not in (408, 429, 500, 502, 503, 504, 524)):
+                    raise
+            except httpx.TransportError:
+                if not patient or attempt:
+                    raise
+            await asyncio.sleep(1)
+
     async def call(self, instruction, payload, limit, *, temperature=0.1):
-        result = await self.client.post(
+        result = await self.post(
             self.cfg.ai_url,
-            headers={"Authorization": "Bearer " + self.cfg.ai_key},
-            json={
+            {
                 "model": self.cfg.model,
                 "messages": [
                     {"role": "system", "content": instruction},
@@ -122,12 +144,8 @@ class AI:
                 "chat_template_kwargs": {"enable_thinking": False},
                 "response_format": {"type": "json_object"},
             },
+            patient=instruction != SCREEN and not instruction.startswith(GUIDE),
         )
-        if rejects_daily_quota(result):
-            raise DailyQuotaExceeded(
-                "Daily neuron allowance exhausted", request=result.request, response=result
-            )
-        result.raise_for_status()
         try:
             choice = result.json()["choices"][0]
             if choice.get("finish_reason") == "length":
@@ -136,7 +154,7 @@ class AI:
             if not isinstance(data, dict):
                 raise InvalidAnswer("invalid object")
             return data
-        except (KeyError, IndexError, TypeError, ValueError) as exc:
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
             raise InvalidAnswer("invalid model response") from exc
 
     async def horoscope(self, day, idea, style):

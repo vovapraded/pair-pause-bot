@@ -1,0 +1,86 @@
+"""Index first-person cues. Only the original message can serve as evidence."""
+
+import re
+from collections import defaultdict
+
+PATTERNS = {
+    "change": r"передумал[аи]?|расхотел[аи]?|разонравил\w*|перехотел[аи]?|отмен\w+|уже (?:есть|не|куп\w+|получ\w+)|купил[аи]?|подарили|заказал[аи]?|сбыл\w+",
+    "dislike": r"не (?:хочу|люблю|нрав\w+|переношу|надо|нуж\w+)|ненавижу|терпеть не могу|меня раздражает",
+    "wish": r"мечтаю|мечта[лют]\w*|моя мечта|хочу|хотел[аи]? бы|мне бы|мне хочется|хотелось бы|вишлист\w*|было бы здорово|давно ищу",
+    "interest": r"обожаю|увлекаюсь|интересуюсь|занимаюсь|люблю|любим\w+|мне (?:очень |так )?(?:нрав\w+|интерес\w+)|фанат\w*|предпочитаю|в восторге",
+    "event": r"годовщин\w*|день рожден\w*|юбилей\w*|экзамен\w*|выпускн\w*|свадьб\w*|отпуск\w*|переезд\w*|защит[ау] диплома",
+    "plan": r"давай\w*|планир\w+|договорил\w*|собираюсь|обеща\w+|не забыть|надо бы|нам надо|сходим|поедем|забронирова\w*",
+}
+CUES = {kind: re.compile(r"\b(?:" + pattern + r")\b", re.I) for kind, pattern in PATTERNS.items()}
+STRONG = re.compile(r"давно|мечт|вишлист|очень хочу|хотел[аи]? бы|обожаю|увлекаюсь|хобби", re.I)
+NEGATIVE = re.compile(r"\b(?:не|перестал[аи]?)\s+(?:очень\s+)?(?:хочу|люблю|мечтаю|хотел[аи]? бы)\b", re.I)
+
+
+def signals(rows):
+    for row in rows:
+        text = row["text"]
+        if not text:
+            continue
+        for kind, pattern in CUES.items():
+            if pattern.search(text):
+                if kind in ("wish", "interest") and NEGATIVE.search(text):
+                    continue
+                yield row["id"], kind, int(bool(STRONG.search(text))), text
+
+
+def index_signals(db, rows):
+    db.executemany(
+        """INSERT OR IGNORE INTO personal_cues(id,kind,strong)
+           SELECT id,?,? FROM history WHERE id=? AND text=?""",
+        ((kind, strong, mid, text) for mid, kind, strong, text in signals(rows)),
+    )
+
+
+def spread(rows, limit):
+    if len(rows) <= limit:
+        return rows
+    if limit == 1:
+        return rows[:1]
+    return [rows[i * (len(rows) - 1) // (limit - 1)] for i in range(limit)]
+
+
+def memories(db, start, end, target, *, plans=False):
+    """Balance people and kinds, retaining earlier wishes alongside later updates."""
+    groups = defaultdict(list)
+    for row in db.execute(
+        """SELECT h.*,c.kind,c.strong FROM personal_cues c JOIN history h ON h.id=c.id
+           WHERE h.stamp>=? AND h.stamp<? ORDER BY h.stamp DESC,h.id DESC""", (start, end)
+    ):
+        if target in ("A", "B") and row["actor"] != target:
+            continue
+        groups[row["actor"], row["kind"]].append(dict(row))
+    selected = {}
+    budgets = {"wish": 10, "interest": 7, "dislike": 4, "event": 3, "plan": 12 if plans else 3}
+    for (_, kind), rows in groups.items():
+        if kind == "change":
+            continue
+        limit = budgets[kind]
+        strong = [r for r in rows if r["strong"]]
+        for r in [*spread(strong, limit), *rows[:limit // 2], *spread(rows, limit // 2)]:
+            selected[r["id"]] = r
+    # Retain related updates even if many unrelated purchases have happened since.
+    topics = defaultdict(dict)
+    for row in selected.values():
+        for token in topic_keys(row["text"]):
+            topics[row["actor"]][token] = row["stamp"]
+    for (actor, kind), rows in groups.items():
+        if kind not in ("change", "dislike"):
+            continue
+        related = [r for r in rows if any(
+            key in topics[actor] and topics[actor][key] <= r["stamp"] for key in topic_keys(r["text"])
+        )]
+        for r in [*rows[:3], *related[:15]]:
+            selected[r["id"]] = r
+    return list(selected.values())
+
+
+def topic_keys(text):
+    return {
+        w[:5] for w in re.findall(r"[а-яёa-z]{5,}", text.casefold())
+        if w[:5] not in {"очень", "давно", "хотел", "тебе", "себе", "только", "сегод", "тепер", "вообщ"}
+    }

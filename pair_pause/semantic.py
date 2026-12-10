@@ -1,0 +1,117 @@
+"""Compact BGE-M3 vectors, resumable backfill and bounded-memory cosine search."""
+
+import asyncio
+import logging
+import sqlite3
+import time
+
+import httpx
+import numpy as np
+
+from .analysis import InvalidAnswer
+from .quota import DailyQuotaExceeded, utc_day
+
+LOG = logging.getLogger(__name__)
+DIM = 1024
+BATCH = 96
+RESERVE = 3000
+
+
+async def embed(ai, texts):
+    url = f"https://api.cloudflare.com/client/v4/accounts/{ai.cfg.account}/ai/run/@cf/baai/bge-m3"
+    response = await ai.post(url, {"text": texts, "truncate_inputs": True})
+    try:
+        values = np.asarray(response.json()["result"]["data"], dtype=np.float32)
+        if values.shape != (len(texts), DIM) or not np.isfinite(values).all():
+            raise ValueError
+        scale = np.abs(values).max(axis=1, keepdims=True)
+        if not scale.all():
+            raise ValueError
+        # One byte per dimension. Normalize again after quantization when taking cosines.
+        return np.rint(values / scale * 127).astype(np.int8)
+    except (TypeError, KeyError, ValueError, OverflowError) as exc:
+        raise InvalidAnswer("invalid embedding batch") from exc
+
+
+def nearest(path, start, end, queries, limit=48):
+    vectors = queries.astype(np.float32)
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    best = [[] for _ in vectors]
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        rows = db.execute(
+            """SELECT v.id,v.vec FROM bge_m3 v JOIN history h ON h.id=v.id
+               WHERE h.stamp>=? AND h.stamp<? AND length(v.vec)=?""", (start, end, DIM)
+        )
+        while batch := rows.fetchmany(512):
+            matrix = np.frombuffer(b"".join(r[1] for r in batch), dtype=np.int8)
+            matrix = matrix.reshape(-1, DIM).astype(np.float32)
+            norms = np.linalg.norm(matrix, axis=1)
+            scores = np.einsum("ij,kj->ki", matrix, vectors) / np.maximum(norms, 1)
+            for ranking, similarities in zip(best, scores, strict=True):
+                top = np.argsort(similarities)[-limit:]
+                ranking.extend((float(similarities[i]), batch[i][0]) for i in top)
+                ranking.sort(reverse=True)
+                del ranking[limit:]
+    finally:
+        db.close()
+    return [[mid for _, mid in ranking] for ranking in best]
+
+
+class SemanticIndex:
+    def __init__(self, cfg, db, ai):
+        self.db, self.ai = db, ai
+        self.enabled = getattr(cfg, "semantic_search", False)
+
+    async def search(self, queries, start, end):
+        if not self.enabled or not self.db.db.execute("SELECT 1 FROM bge_m3 LIMIT 1").fetchone():
+            return []
+        try:
+            texts = list(dict.fromkeys(q[:600] for q in queries if q.strip()))[:5]
+            if not texts:
+                return []
+            vectors = await asyncio.wait_for(embed(self.ai, texts), timeout=12)
+            return await asyncio.to_thread(nearest, self.db.path, start, end, vectors)
+        except DailyQuotaExceeded:
+            raise
+        except (httpx.HTTPError, InvalidAnswer, asyncio.TimeoutError, sqlite3.Error) as exc:
+            LOG.warning("Vector search unavailable (%s)", type(exc).__name__)
+            return []
+
+    def pending(self):
+        return self.db.db.execute(
+            """SELECT h.id,h.text FROM history h LEFT JOIN bge_m3 v ON h.id=v.id
+               WHERE h.text!='' AND v.id IS NULL ORDER BY h.id DESC LIMIT ?""", (BATCH,)
+        ).fetchall()
+
+    async def index(self, rows):
+        # A Telegram edit may arrive during inference, including a second edit in the same second.
+        vectors = await embed(self.ai, [r["text"] for r in rows])
+        with self.db.db:
+            self.db.db.executemany(
+                """INSERT OR IGNORE INTO bge_m3(id,vec)
+                   SELECT id,? FROM history WHERE id=? AND text=? AND text!=''""",
+                ((v.tobytes(), r["id"], r["text"]) for r, v in zip(rows, vectors, strict=True)),
+            )
+
+    async def run(self, quota):
+        checked_until = 0
+        while self.enabled:
+            try:
+                rows = self.pending()
+                if not rows or quota.is_empty(utc_day()):
+                    await asyncio.sleep(60)
+                    continue
+                if time.monotonic() >= checked_until:
+                    left = await quota.remaining(utc_day())
+                    if left is None or left <= RESERVE:
+                        await asyncio.sleep(300)
+                        continue
+                    checked_until = time.monotonic() + 60
+                await self.index(rows)
+                await asyncio.sleep(0.25)
+            except DailyQuotaExceeded:
+                self.db.state_set("quota_empty", utc_day().toordinal())
+            except (httpx.HTTPError, InvalidAnswer, sqlite3.Error) as exc:
+                LOG.warning("Embedding backfill paused (%s)", type(exc).__name__)
+                await asyncio.sleep(60)

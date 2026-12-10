@@ -4,6 +4,8 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+from .profiles import index_signals
+
 WINDOW_SECONDS = 45 * 60
 SEARCH_STOP = frozenset(
     "а в во и или к ко на по про у о об с со за от до для из мы я ты он она они вы мне нас нам мы "
@@ -77,6 +79,18 @@ class Memory:
                 id INTEGER PRIMARY KEY, actor TEXT NOT NULL, stamp INTEGER NOT NULL,
                 text TEXT NOT NULL, edited_at INTEGER);
             CREATE INDEX IF NOT EXISTS history_stamp ON history(stamp);
+            CREATE TABLE IF NOT EXISTS personal_cues (
+                id INTEGER NOT NULL, kind TEXT NOT NULL, strong INTEGER NOT NULL, PRIMARY KEY(id,kind));
+            CREATE TABLE IF NOT EXISTS bge_m3 (id INTEGER PRIMARY KEY, vec BLOB NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS history_edit_indexes AFTER UPDATE OF text ON history BEGIN
+                DELETE FROM personal_cues WHERE id=old.id;
+                DELETE FROM bge_m3 WHERE id=old.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS history_delete_indexes AFTER DELETE ON history BEGIN
+                DELETE FROM personal_cues WHERE id=old.id;
+                DELETE FROM bge_m3 WHERE id=old.id;
+                INSERT INTO history_search(history_search,rowid,text) VALUES ('delete',old.id,old.text);
+            END;
             CREATE VIRTUAL TABLE IF NOT EXISTS history_search USING fts5(text, content='history', content_rowid='id');
             CREATE TRIGGER IF NOT EXISTS history_insert AFTER INSERT ON history BEGIN
                 INSERT INTO history_search(rowid,text) VALUES (new.id,new.text);
@@ -91,6 +105,10 @@ class Memory:
                 self.db.execute("""INSERT OR IGNORE INTO history(id,actor,stamp,text,edited_at)
                                   SELECT id,actor,stamp,text,edited_at FROM recent""")
                 self.db.execute("INSERT OR REPLACE INTO state VALUES ('history_initialized',1)")
+        if not self.state("personal_cues_v1"):
+            with self.db:
+                index_signals(self.db, self.db.execute("SELECT id,text FROM history WHERE text!=''"))
+                self.db.execute("INSERT OR REPLACE INTO state VALUES ('personal_cues_v1',1)")
 
     def state(self, name, default=0):
         row = self.db.execute("SELECT v FROM state WHERE k=?", (name,)).fetchone()
@@ -122,7 +140,8 @@ class Memory:
     def _write_history(self, rows, *, importing=False):
         # Live edits can share a timestamp. An export only supersedes a strictly older version.
         condition = ">" if importing else ">="
-        return self.db.executemany(
+        rows = list(rows)
+        changed = self.db.executemany(
             f"""INSERT INTO history(id,actor,stamp,text,edited_at) SELECT :id,:actor,:stamp,:text,:edited_at
                 WHERE NOT EXISTS (SELECT 1 FROM translation_drafts WHERE id=:id)
                 ON CONFLICT(id) DO UPDATE SET text=excluded.text, edited_at=excluded.edited_at
@@ -133,6 +152,9 @@ class Memory:
                         AND substr(excluded.text,1,1600)=history.text))""",
             rows,
         ).rowcount
+        if changed:
+            index_signals(self.db, rows)
+        return changed
 
     def import_history(self, rows):
         with self.db:

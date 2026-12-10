@@ -57,12 +57,12 @@ HELP = """Я помогаю взять паузу в споре.
 /translate — бережно переформулировать твоё следующее текстовое сообщение.
 /summary — итоги сегодняшнего дня, /summary вчера — итоги вчерашнего.
 Можно указать дату, например /summary 2026-12-03.
-Чтобы спросить о переписке, напиши @имя_бота и свой вопрос.
-Для этого я сохраняю текст и подписи к сообщениям вас двоих в этой группе.
+Напиши @имя_бота и вопрос. Могу найти договорённость, предложить подарок, разобрать общение, посчитать активность или просто поболтать.
+Я сохраняю текст и подписи вас двоих, учитываю желания и изменения планов.
 Кнопками под сообщением о паузе каждый может оценить моё решение.
 Досрочно снять паузу с обоих может тот, кому была адресована реплика.
 /quota — остаток бесплатной квоты AI и время обновления
-Свежие реплики для анализа обрабатывает Cloudflare Workers AI."""
+Тексты для анализа и поиска по смыслу обрабатывает Cloudflare Workers AI."""
 
 
 class MuteResult(Enum):
@@ -221,6 +221,23 @@ class PairBot:
             self.unchanged_drafts.discard(msg.message_id)
 
     async def history_reply(self, msg, bot, actor, *, day=None, question=None):
+        async def progress():
+            try:
+                while True:
+                    await bot.send_chat_action(chat_id=self.cfg.chat, action="typing",
+                                               message_thread_id=topic_id(msg) or None)
+                    await asyncio.sleep(4)
+            except TelegramError:
+                pass
+
+        indicator = asyncio.create_task(progress())
+        try:
+            await self.answer_question(msg, bot, actor, day, question)
+        finally:
+            indicator.cancel()
+            await asyncio.gather(indicator, return_exceptions=True)
+
+    async def answer_question(self, msg, bot, actor, day, question):
         today = msg.date.astimezone(self.cfg.zone).date()
         async with self.history_slot:
             try:
@@ -229,7 +246,11 @@ class PairBot:
                 else:
                     parent = getattr(msg, "reply_to_message", None)
                     reply_id = parent.message_id if parent and parent.chat_id == self.cfg.chat else None
-                    answer = await self.history.ask(question, today, actor, reply_id=reply_id)
+                    previous = None
+                    if reply_id and getattr(getattr(parent, "from_user", None), "id", None) == bot.id:
+                        previous = parent.text
+                        reply_id = None
+                    answer = await self.history.ask(question, today, actor, reply_id=reply_id, previous=previous)
             except DailyQuotaExceeded:
                 self.db.state_set("quota_empty", utc_day().toordinal())
                 await self.quota.notify(bot)
@@ -640,6 +661,7 @@ def main():
         app.bot_data["quota"] = asyncio.create_task(handlers.quota.monitor(app.bot))
         app.bot_data["diary"] = asyncio.create_task(handlers.diary.run(app.bot))
         app.bot_data["horoscope"] = asyncio.create_task(handlers.horoscope.run(app.bot))
+        app.bot_data["semantic"] = asyncio.create_task(handlers.history.semantic.run(handlers.quota))
         try:
             await app.bot.set_my_commands(
                 [
@@ -662,7 +684,7 @@ def main():
             LOG.warning("Command menu unavailable (%s)", type(exc).__name__)
 
     async def stop(app):
-        tasks = [app.bot_data[k] for k in ("prune", "quota", "horoscope", "diary") if k in app.bot_data]
+        tasks = [app.bot_data[k] for k in ("prune", "quota", "horoscope", "diary", "semantic") if k in app.bot_data]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

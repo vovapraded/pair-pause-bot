@@ -1,0 +1,142 @@
+"""Local, reproducible statistics. Message timestamps are not a call log."""
+
+import html
+import re
+from collections import Counter
+from datetime import datetime, timedelta
+
+from .profiles import spread
+
+CALL = re.compile(r"\b(?:созв[ао]н\w*|(?:пере|по|до|видео)?звон\w*|(?:набер|набир)\w*|трубк\w*|фейстайм\w*|facetime)\b")
+EXCLUDE = re.compile(
+    r"\b(?:не|нет|нельзя|сорвал\w*|пропуст\w*|пропущ\w*|отмен\w*|без|если|вчера|завтра|"
+    r"мам\w*|пап\w*|коллег\w*|рабоч\w*|клиент\w*|начальн\w*|врач\w*|родител\w*|"
+    r"чтобы?|давай\w*|предлагаю|будем|потом|могли|бы|может|хочу|хотел\w*)\b|"
+    r"\b(?:с|со) (?!тобой\b|вами\b|утра\b)[а-яё]+|\?"
+)
+STARTED = re.compile(
+    r"\b(?:(?:мы |уже )?созвонились|созвонил[аи]сь с тобой|мы (?:уже )?(?:в звонке|на созвоне)|"
+    r"я (?:уже )?в звонке|ты (?:уже )?взял[а]? трубку|(?:взял[а]?|поднял[а]?) трубку|"
+    r"начал[иасья]* (?:наш )?(?:видео)?(?:звонок|созвон))\b"
+)
+AFTER = re.compile(
+    r"\b(?:спасибо (?:тебе )?за (?:наш |этот |приятный |долгий )?(?:созвон|звонок)|"
+    r"после нашего созвона|закончили созвон|рад[аы]?,? что (?:мы )?созвонились|"
+    r"приятно было (?:с тобой )?созвониться)\b"
+)
+DIAL = re.compile(r"^(?:я |я тебе |тебе |уже |сейчас |щас |вс[её] )*(?:набираю|звоню|перезваниваю)(?: тебе)?[ .!❤️]*$")
+CLOCK = re.compile(r"\b(?:в|с|около)\s*([01]?\d|2[0-3])(?:[:.]([0-5]\d))?(?![:.]\d)\b")
+CONFLICT = re.compile(
+    r"\b(?:ссор\w*|поссор\w*|ругаем\w*|поруг\w*|конфликт\w*|обид\w*|извини\w*|злишь\w*|"
+    r"мне больно|меня задел\w*|ты опять|ты никогда|не слышишь|не понимаешь|претензи\w*)\b", re.I
+)
+
+
+def link(cfg, mid, when):
+    group = str(cfg.chat)
+    label = when.strftime("%d.%m %H:%M")
+    return f'<a href="https://t.me/c/{group[4:]}/{mid}">{label}</a>' if group.startswith("-100") else label
+
+
+def histogram(hours):
+    counts = Counter(hours)
+    return ", ".join(f"{hour:02d}–{(hour + 1) % 24:02d} ч ({n})" for hour, n in counts.most_common(4))
+
+
+def call_report(rows, cfg):
+    mentions = 0
+    events, attempts = [], []
+    for row in rows:
+        text = " ".join(row["text"].lower().split())
+        if not CALL.search(text):
+            continue
+        mentions += 1
+        if EXCLUDE.search(text):
+            continue
+        stamp = row["stamp"]
+        when = datetime.fromtimestamp(stamp, cfg.zone)
+        if DIAL.fullmatch(text):
+            attempts.append(when)
+            continue
+        if not (STARTED.search(text) or AFTER.search(text)):
+            continue
+        explicit = CLOCK.search(text) if STARTED.search(text) else None
+        hour = int(explicit[1]) if explicit else None
+        if hour is not None and 1 <= hour < 12 and "вечера" in text:
+            hour += 12
+        if hour is None and not AFTER.search(text) and re.search(r"\b(?:сейчас|только что|уже|в звонке|трубку)\b", text):
+            hour = when.hour
+        if events and stamp - events[-1]["last"] <= 45 * 60:
+            event = events[-1]
+            event["last"] = stamp
+            if hour is not None and (explicit or event["hour"] is None):
+                event.update(hour=hour, id=row["id"], when=when)
+            continue
+        if hour is None and attempts and 0 <= stamp - attempts[-1].timestamp() <= 45 * 60:
+            hour = attempts[-1].hour
+        events.append({"id": row["id"], "when": when, "last": stamp, "hour": hour})
+
+    hours = [e["hour"] for e in events if e["hour"] is not None]
+    if hours:
+        result = "Оценка времени созвонов по переписке — " + histogram(hours) + "."
+        if len(hours) < 3 or max(Counter(hours).values()) == 1:
+            result += " Устойчивого привычного времени по этим данным не видно."
+    else:
+        result = "Надёжно определить обычное время созвонов по переписке не получилось."
+    result += (
+        f"\nПросмотрено сообщений — {len(rows)}, упоминаний — {mentions}. "
+        f"Похожих на состоявшийся разговор эпизодов — {len(events)}, с оценкой времени — {len(hours)}."
+    )
+    if attempts:
+        result += f"\nОтдельно реплики о наборе номера — {histogram(t.hour for t in attempts)}. Это ещё не подтверждение разговора."
+    result += (
+        f"\n<i>Время по {html.escape(cfg.zone.key)}. Системных записей звонков нет. "
+        "Учитываю явное время или близкие сообщения о начале разговора. Предложения исключены.</i>"
+    )
+    if events:
+        result += "\nПримеры — " + ", ".join(link(cfg, e["id"], e["when"]) for e in spread(events, 3))
+    return result
+
+
+def activity(rows, cfg, term=None):
+    if term:
+        pattern = re.compile(r"(?<!\w)" + re.escape(term) + r"(?!\w)", re.I)
+        rows = [row for row in rows if pattern.search(row["text"])]
+        header = f"Сообщений с фразой «{html.escape(term)}» — {len(rows)}."
+    else:
+        header = f"Всего сообщений — {len(rows)}."
+    if not rows:
+        return header
+    times = [datetime.fromtimestamp(r["stamp"], cfg.zone) for r in rows]
+    counts = Counter(r["actor"] for r in rows)
+    people = ", ".join(f"{html.escape(name)} — {counts[k]}" for k, name in zip("AB", cfg.names, strict=True))
+    return (
+        f"{header} {people}.\nДней с такими сообщениями — {len({t.date() for t in times})}."
+        f"\nЧаще всего писали в эти часы ({html.escape(cfg.zone.key)}) — {histogram(t.hour for t in times)}."
+    )
+
+
+def relationship_context(db, rows, start, end, zone, conflicts):
+    """Calculate metrics over all turns. Use time-stratified windows for interpretation."""
+    first, last = [datetime.fromtimestamp(r["stamp"], zone).date() for r in (rows[0], rows[-1])]
+    middle = first + timedelta(days=((last - first).days + 1) // 2)
+    metrics = []
+    samples = {}
+    episodes = []
+    for row in rows:
+        if conflicts and CONFLICT.search(row["text"]) and (
+            not episodes or row["stamp"] - episodes[-1]["stamp"] > 3600
+        ):
+            episodes.append(row)
+    for lo, hi in ([(first, last)] if first == last else [(first, middle - timedelta(days=1)), (middle, last)]):
+        part = [r for r in rows if lo <= datetime.fromtimestamp(r["stamp"], zone).date() <= hi]
+        counts = Counter(row["actor"] for row in part)
+        metrics.append(dict(
+            start=lo.isoformat(), end=hi.isoformat(), messages=len(part), by_author=dict(counts),
+            per_day=round(len(part) / ((hi - lo).days + 1), 1),
+        ))
+        for r in spread(part, 4 if conflicts else 12):
+            samples.update((m["id"], m) for m in db.history_context(r["id"], start, end, radius=2))
+    for r in spread(episodes, 18):
+        samples.update((m["id"], m) for m in db.history_context(r["id"], start, end, radius=3))
+    return metrics, list(samples.values())
