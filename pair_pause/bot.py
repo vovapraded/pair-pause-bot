@@ -29,7 +29,7 @@ from .config import Config
 from .diary import Diary
 from .history import History
 from .horoscope import Horoscope
-from .memory import Memory, ai_rows
+from .memory import Memory, Moderation, ai_rows
 from .quota import DailyQuotaExceeded, Quota, utc_day
 
 LOG = logging.getLogger(__name__)
@@ -46,7 +46,18 @@ FOCUS_DURATION = re.compile(r"([0-9]{1,6})\s*(мин(?:ут[ауы]?|\.)?|ч(?:�
 FOCUS_KEYBOARD = InlineKeyboardMarkup(
     [[InlineKeyboardButton("Выйти из фокуса", callback_data="pause:release")]]
 )
+MODERATION_LABELS = {
+    Moderation.MUTE: "Мут и советы",
+    Moderation.ADVICE: "Пауза и советы без мута",
+    Moderation.OFF: "Полностью выключить",
+}
+MODERATION_ARGS = {
+    "вкл": Moderation.MUTE, "on": Moderation.MUTE,
+    "советы": Moderation.ADVICE, "advice": Moderation.ADVICE,
+    "выкл": Moderation.OFF, "off": Moderation.OFF,
+}
 HELP = """Я помогаю взять паузу в споре.
+/automute — выбрать реакцию на агрессию. Можно оставить советы без мута или совсем отключить проверку.
 /focus 30 минут или /focus 2 часа — отключить сообщения для вас двоих. Выйти может каждый.
 /horoscope — время тихого гороскопа для двоих. Изменить его можно через /horoscope 09:30.
 /checkin — время вечернего опроса. Изменить: /checkin 22:45.
@@ -133,6 +144,16 @@ class PairBot:
         arg = parts[1].strip() if len(parts) == 2 else ""
         if cmd in ("/help", "/start"):
             answer = HELP
+        elif cmd == "/automute":
+            async with self.pause_lock:
+                mode = MODERATION_ARGS.get(arg.casefold())
+                if mode is not None:
+                    self.db.set_moderation(mode, msg.message_id)
+                text, keyboard = self.moderation_menu()
+            if arg and mode is None:
+                text = "Настройка не изменилась. Выбери режим кнопкой.\n\n" + text
+            await msg.reply_text(text, reply_markup=keyboard)
+            return
         elif cmd == "/focus":
             await self.focus(msg, context.bot, arg, update.update_id)
             return
@@ -174,6 +195,55 @@ class PairBot:
         else:
             return
         await msg.reply_text(answer)
+
+    def moderation_menu(self):
+        mode = self.db.moderation
+        revision = self.db.state("moderation_revision")
+        details = {
+            Moderation.MUTE: (
+                f"Я могу запретить вам обоим писать на {self.cfg.pause} мин. и дать совет. "
+                "Если прав не хватит, предложу добровольную паузу."
+            ),
+            Moderation.ADVICE: "Я предложу добровольную паузу и дам совет. Вы оба сможете писать.",
+            Moderation.OFF: (
+                "Проверка на агрессию выключена. Я не буду предлагать паузы и давать советы. "
+                "История и /focus работают как обычно."
+            ),
+        }
+        text = f"Реакция на агрессивные сообщения · для двоих\n\n{details[mode]}"
+        if any(self.db.state(f"mute_{uid}") > now() for uid in self.cfg.people):
+            text += "\n\nТекущий мут остаётся в силе."
+        rows = []
+        for option, label in MODERATION_LABELS.items():
+            mark = "✓ " if option == mode else ""
+            data = f"automute:{revision}:{option.value}"
+            rows.append([InlineKeyboardButton(mark + label, callback_data=data)])
+        return text, InlineKeyboardMarkup(rows)
+
+    async def moderation_callback(self, update, context):
+        query = update.callback_query
+        msg = query.message
+        if not msg or msg.chat.id != self.cfg.chat or query.from_user.id not in self.cfg.people:
+            await query.answer("Настройка доступна только двум участникам группы.")
+            return
+        _, revision, value = query.data.split(":")
+        mode = Moderation(int(value))
+        async with self.pause_lock:
+            if int(revision) != self.db.state("moderation_revision"):
+                notice = "Настройка уже изменилась. Меню обновлено, выбери режим ещё раз."
+            elif mode == self.db.moderation:
+                await query.answer("Этот режим уже выбран.")
+                return
+            else:
+                self.db.set_moderation(mode)
+                notice = "Настройка сохранена для двоих."
+            text, keyboard = self.moderation_menu()
+        await query.answer(notice)
+        try:
+            await query.edit_message_text(text, reply_markup=keyboard)
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).casefold():
+                raise
 
     async def start_translation(self, update, context, actor, text, dispatch):
         msg = update.message
@@ -454,7 +524,7 @@ class PairBot:
             await query.answer("Пауза закончена.")
             await query.edit_message_reply_markup(reply_markup=FEEDBACK)
 
-    async def start_pause(self, msg, bot, latest, cue, update_id):
+    async def start_pause(self, msg, bot, latest, cue, update_id, allow_mute):
         async with self.pause_lock:
             current = now()
             stamp = latest.get("edited_at") or latest["stamp"]
@@ -497,7 +567,10 @@ class PairBot:
                 pause_trigger_update=update_id,
                 release_update=0,
             )
-            state = await self.mute_pair(bot, msg.chat.type, pause_until)
+            # A queued check must respect the setting both at receipt and at enforcement.
+            state = MuteResult.UNAVAILABLE
+            if allow_mute and self.db.moderation == Moderation.MUTE:
+                state = await self.mute_pair(bot, msg.chat.type, pause_until)
             hard = any(self.db.state(f"mute_{uid}") > current for uid in self.cfg.people)
             button = InlineKeyboardButton(
                 "Снять мут с обоих" if hard else "Завершить паузу", callback_data="pause:release"
@@ -564,13 +637,14 @@ class PairBot:
             elif parent.from_user.id == context.bot.id:
                 reply_to = {"actor": "bot"}
         received = time.monotonic()
-        job = self.analyze(msg, context.bot, recent, reply_to, received, update.update_id)
+        allow_mute = self.db.moderation == Moderation.MUTE
+        job = self.analyze(msg, context.bot, recent, reply_to, received, update.update_id, allow_mute)
         if dispatch:
             context.application.create_task(job, update=update)
         else:
             await job
 
-    async def analyze(self, msg, bot, recent, reply_to, received, update_id):
+    async def analyze(self, msg, bot, recent, reply_to, received, update_id, allow_mute):
         latest = recent[-1]
         stamp = latest.get("edited_at") or latest["stamp"]
         stage = "screen"
@@ -593,7 +667,7 @@ class PairBot:
             if not self.db.is_current(latest):
                 return
             stage = "telegram"
-            paused = cue and await self.start_pause(msg, bot, latest, cue, update_id)
+            paused = cue and await self.start_pause(msg, bot, latest, cue, update_id, allow_mute)
             if paused:
                 LOG.info(
                     "Pause event=%d total_age_s=%d queue_ms=%.0f model_ms=%.0f telegram_ms=%.0f",
@@ -607,6 +681,8 @@ class PairBot:
                 return
             stage = "guidance"
             async with self.followup_slots:
+                if not self.db.is_current(latest):
+                    return
                 advice = await self.ai.guide(ai_rows(recent, self.cfg.zone), self.db.previous_advice())
         except DailyQuotaExceeded:
             self.db.state_set("quota_empty", utc_day().toordinal())
@@ -631,6 +707,8 @@ class PairBot:
             await msg.reply_text(common)
         else:
             for label, tip in zip(self.cfg.names, (a, b), strict=True):
+                if not self.db.is_current(latest):
+                    return
                 await msg.reply_text(
                     f"{html.escape(label)}\n<tg-spoiler>{html.escape(tip)}</tg-spoiler>", parse_mode="HTML"
                 )
@@ -666,6 +744,7 @@ def main():
             await app.bot.set_my_commands(
                 [
                     ("help", "Как работает бот"),
+                    ("automute", "Реакция на агрессию — мут, советы или отключение"),
                     ("focus", "Отключить сообщения для двоих на заданное время"),
                     ("horoscope", "Время ежедневного гороскопа для двоих"),
                     ("translate", "Сказать следующую фразу нежнее"),
@@ -702,7 +781,7 @@ def main():
     target = filters.Chat(cfg.chat) & filters.User(cfg.people)
     app.add_handler(
         CommandHandler(
-            ["focus", "translate", "horoscope", "checkin", "diary", "kittens"],
+            ["automute", "focus", "translate", "horoscope", "checkin", "diary", "kittens"],
             partial(handlers.command, dispatch=True),
             filters=target & filters.UpdateType.MESSAGE,
         )
@@ -738,6 +817,7 @@ def main():
         )
     )
     app.add_error_handler(handlers.error)
+    app.add_handler(CallbackQueryHandler(handlers.moderation_callback, pattern=r"^automute:[0-9]+:[012]$"))
     app.add_handler(CallbackQueryHandler(handlers.feedback, pattern=r"^pause:(yes|no)$"))
     app.add_handler(CallbackQueryHandler(handlers.release, pattern=r"^pause:release$"))
     app.add_handler(

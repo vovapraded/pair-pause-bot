@@ -16,7 +16,7 @@ from pair_pause.analysis import AI, InvalidAnswer, advice_key, read_advice
 from pair_pause.bot import MuteResult, PairBot, focus_seconds
 from pair_pause.config import Config
 from pair_pause.import_history import read_export
-from pair_pause.memory import Memory
+from pair_pause.memory import Memory, Moderation
 from pair_pause.quota import DailyQuotaExceeded
 
 UTC = timezone.utc
@@ -389,6 +389,161 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await job
         self.assertEqual(self.mem.state("release_update"), 4)
         self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+
+    async def test_automute_status_scope_and_invalid_argument(self):
+        for who, chat in ((40, self.cfg.chat), (20, -1234)):
+            update = self.update(1, who, "/automute выкл", chat)
+            await self.app.command(update, self.ctx)
+            update.message.reply_text.assert_not_awaited()
+        for text in ("/automute", "/automute выкл вкл"):
+            update = self.update(2, 30, text)
+            await self.app.command(update, self.ctx)
+            answer = update.message.reply_text.await_args
+            rows = answer.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(rows[0][0].text, "✓ Мут и советы")
+            if text != "/automute":
+                self.assertIn("не изменилась", answer.args[0])
+        self.assertEqual(self.mem.state("automute_command"), 0)
+
+    async def test_automute_advice_survives_restart_and_keeps_voluntary_pause(self):
+        soft = self.update(1, 20, "/automute@test_pair_bot СОВЕТЫ")
+        await self.app.command(soft, self.ctx)
+        self.assertIn("добровольную", soft.message.reply_text.await_args.args[0])
+        fresh_db = Memory(self.cfg.path, self.cfg.chat)
+        self.addCleanup(fresh_db.db.close)
+        bot = PairBot(self.cfg, fresh_db, self.ai)
+        self.ai.screen.return_value = "Выпад"
+        self.ai.guide.return_value = ("Спроси, что случилось.", None, None)
+        attack = self.update(2, 30, "Выпад")
+        await bot.message(attack, self.ctx)
+        pause, advice = attack.message.reply_text.await_args_list
+        self.assertIn("добровольную", pause.args[0])
+        self.assertEqual(pause.kwargs["reply_markup"].inline_keyboard[1][0].text, "Завершить паузу")
+        self.assertEqual(advice.args[0], "Спроси, что случилось.")
+        self.bot.get_chat_member.assert_not_awaited()
+        self.bot.restrict_chat_member.assert_not_awaited()
+        await bot.release(self.release_button(20, 3), self.ctx)
+        await bot.command(self.update(4, 30, "/automute вкл"), self.ctx)
+        await bot.command(soft, self.ctx)  # Redelivery of an older setting must not undo the change.
+        await bot.message(self.update(5, 20, "Выпад"), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+
+    async def test_automute_off_preserves_current_mute_and_release_rule(self):
+        await self.conversation(None)
+        off = self.update(3, 30, "/automute off")
+        await self.app.command(off, self.ctx)
+        self.assertIn("Текущий мут", off.message.reply_text.await_args.args[0])
+        await self.app.release(self.release_button(30, 4), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+        await self.app.release(self.release_button(20, 5), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 4)
+
+    async def test_automute_off_does_not_disable_focus(self):
+        await self.app.command(self.update(1, 20, "/automute off"), self.ctx)
+        await self.app.command(self.update(2, 30, "/focus 30 минут"), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+        await self.app.release(self.release_button(30, 3), self.ctx)
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 4)
+        self.assertEqual(self.mem.moderation, Moderation.OFF)
+
+    async def test_automute_must_be_on_at_receipt_and_after_screening(self):
+        async def screen(current, *args):
+            mode = "advice" if current["id"] == 1 else "on"
+            await self.app.command(self.update(current["id"] + 1, 20, f"/automute {mode}"), self.ctx)
+            return current["text"]
+
+        self.ai.screen.side_effect = screen
+        self.ai.guide.return_value = None
+        for mid in (1, 4):
+            attack = self.update(mid, 30, "Выпад")
+            await self.app.message(attack, self.ctx)
+            self.assertIn("добровольную", attack.message.reply_text.await_args.args[0])
+            await self.app.release(self.release_button(20, mid + 2, mid + 1000), self.ctx)
+        self.assertEqual(self.mem.moderation, Moderation.MUTE)
+        self.bot.restrict_chat_member.assert_not_awaited()
+
+    async def test_automute_buttons_change_shared_mode_and_refresh_stale_menus(self):
+        menu = self.update(1, 20, "/automute")
+        await self.app.command(menu, self.ctx)
+        rows = menu.message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
+
+        async def click(button, uid=30, chat=None):
+            query = NS(
+                data=button.callback_data, from_user=NS(id=uid), message=NS(chat=NS(id=chat or self.cfg.chat)),
+                answer=AsyncMock(), edit_message_text=AsyncMock(),
+            )
+            await self.app.moderation_callback(NS(callback_query=query), self.ctx)
+            query.answer.assert_awaited_once()
+            return query
+
+        for uid, chat in ((40, self.cfg.chat), (20, -1234)):
+            rejected = await click(rows[2][0], uid, chat)
+            rejected.edit_message_text.assert_not_awaited()
+        same = await click(rows[0][0])
+        same.edit_message_text.assert_not_awaited()
+        self.assertEqual(self.mem.moderation, Moderation.MUTE)
+        soft = await click(rows[1][0])
+        self.assertEqual(self.mem.moderation, Moderation.ADVICE)
+        self.assertIn("добровольную", soft.edit_message_text.await_args.args[0])
+        stale = await click(rows[2][0], 20)
+        self.assertEqual(self.mem.moderation, Moderation.ADVICE)
+        refreshed = stale.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual(refreshed[1][0].text, "✓ Пауза и советы без мута")
+        off = await click(refreshed[2][0], 20)
+        self.assertEqual(self.mem.moderation, Moderation.OFF)
+        self.assertIn("выключена", off.edit_message_text.await_args.args[0])
+        updated = off.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+        await click(updated[0][0])
+        self.assertEqual(self.mem.moderation, Moderation.MUTE)
+
+    async def test_automute_off_keeps_history_and_edits_without_moderation_after_restart(self):
+        await self.app.command(self.update(1, 30, "/automute выкл"), self.ctx)
+        fresh_db = Memory(self.cfg.path, self.cfg.chat)
+        self.addCleanup(fresh_db.db.close)
+        bot = PairBot(self.cfg, fresh_db, self.ai)
+        self.ai.screen.return_value = "Выпад"
+        self.ai.guide.return_value = None
+        msg = self.update(2, 20, "Выпад")
+        await bot.message(msg, self.ctx, dispatch=True)
+        edit = self.update(2, 20, "Новая версия").message
+        edit.edit_date = datetime.fromtimestamp(STAMP, UTC)
+        await bot.message(NS(message=None, edited_message=edit, update_id=3), self.ctx)
+        self.assertEqual(fresh_db.history_rows(0, STAMP + 1)[0]["text"], "Новая версия")
+        self.assertEqual(fresh_db.window(), [])
+        self.ai.screen.assert_not_awaited()
+        self.ai.guide.assert_not_awaited()
+        self.bot.restrict_chat_member.assert_not_awaited()
+        msg.message.reply_text.assert_not_awaited()
+        edit.reply_text.assert_not_awaited()
+        await bot.command(self.update(4, 30, "/automute on"), self.ctx)
+        await bot.message(self.update(5, 30, "Выпад"), self.ctx)
+        self.assertEqual(self.ai.screen.await_args.args[1], [])
+        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+
+    async def test_automute_off_discards_pending_check_even_after_reenabling(self):
+        async def screen(*args):
+            await self.app.command(self.update(2, 20, "/automute off"), self.ctx)
+            await self.app.command(self.update(3, 30, "/automute on"), self.ctx)
+            return "Выпад"
+
+        self.ai.screen.side_effect = screen
+        attack = self.update(1, 30, "Выпад")
+        await self.app.message(attack, self.ctx)
+        self.bot.restrict_chat_member.assert_not_awaited()
+        self.ai.guide.assert_not_awaited()
+        attack.message.reply_text.assert_not_awaited()
+        self.assertEqual(self.mem.history_count(0, STAMP + 1), 1)
+
+    async def test_automute_off_discards_inflight_guidance(self):
+        async def guide(*args):
+            await self.app.command(self.update(3, 20, "/automute off"), self.ctx)
+            return ("Запоздалый совет", None, None)
+
+        self.ai.guide.side_effect = guide
+        calls = await self.conversation(None)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("на 5 мин.", calls[0].args[0])
 
     def test_focus_duration(self):
         for arg, seconds in (

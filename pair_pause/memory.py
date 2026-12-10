@@ -2,6 +2,7 @@ import json
 import re
 import sqlite3
 from datetime import datetime
+from enum import IntEnum
 from pathlib import Path
 
 from .profiles import index_signals
@@ -13,6 +14,12 @@ SEARCH_STOP = frozenset(
     "почему зачем чем чего чего-нибудь ли бы же там тут еще уже раз очень было были был была "
     "мысль чат чате переписке сообщения обсуждали говорили писали вспомни напомни пожалуйста".split()
 )
+
+
+class Moderation(IntEnum):
+    MUTE = 2
+    ADVICE = 1
+    OFF = 0
 
 
 def search_tokens(query):
@@ -131,6 +138,27 @@ class Memory:
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO state VALUES (?,?)", values.items())
 
+    @property
+    def moderation(self):
+        return Moderation(self.state("moderation", Moderation.MUTE))
+
+    def set_moderation(self, mode, command_id=None):
+        if command_id is not None and command_id <= self.state("automute_command"):
+            return
+        with self.db:
+            if command_id is not None:
+                self.db.execute("INSERT OR REPLACE INTO state VALUES ('automute_command',?)", (command_id,))
+            if mode == self.moderation:
+                return
+            self.db.execute("INSERT OR REPLACE INTO state VALUES ('moderation',?)", (mode,))
+            self.db.execute(
+                """INSERT INTO state VALUES ('moderation_revision',1)
+                   ON CONFLICT(k) DO UPDATE SET v=v+1"""
+            )
+            if mode == Moderation.OFF:
+                # Invalidate queued checks and advice without touching the permanent history.
+                self.db.execute("DELETE FROM recent")
+
     def prune(self, now):
         with self.db:
             self.db.execute(
@@ -240,6 +268,9 @@ class Memory:
                 if mid <= self.state("last_live"):
                     return False
                 self.db.execute("INSERT OR REPLACE INTO state VALUES ('last_live',?)", (mid,))
+            if self.moderation == Moderation.OFF:
+                return False
+            if edited_at is None:
                 result = self.db.execute(
                     "INSERT OR IGNORE INTO recent(id,actor,stamp,text) VALUES (?,?,?,?)",
                     (mid, actor, stamp, body[:1600]),
