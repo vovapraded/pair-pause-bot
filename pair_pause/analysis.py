@@ -5,6 +5,7 @@ import re
 
 import httpx
 
+from .config import mentioned_roles
 from .quota import DailyQuotaExceeded, rejects_daily_quota
 
 SCREEN = """За один проход проверь текущую реплику current. Формат JSON
@@ -130,13 +131,28 @@ class AI:
             await asyncio.sleep(1)
 
     async def call(self, instruction, payload, limit, *, temperature=0.1):
+        content = json.dumps(payload, ensure_ascii=False)
+        # Resolve only usernames already present in the question or dialogue.
+        mentions = mentioned_roles(self.cfg, content)
+        system = instruction
+        if mentions:
+            people = {
+                role: {"name": name, "username": mentions[role]}
+                for role, name in zip("AB", self.cfg.names, strict=True) if role in mentions
+            }
+            content = json.dumps({**payload, "participants": people}, ensure_ascii=False)
+            system += (
+                "\nВ participants указаны роли, имена и Telegram-ники упомянутых участников. "
+                "Ник и имя относятся к одному человеку. В ответе используй имя, если не спрашивают ник. "
+                "Упоминание не меняет автора сообщения."
+            )
         result = await self.post(
             self.cfg.ai_url,
             {
                 "model": self.cfg.model,
                 "messages": [
-                    {"role": "system", "content": instruction},
-                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": content},
                 ],
                 "temperature": temperature,
                 "max_completion_tokens": limit,

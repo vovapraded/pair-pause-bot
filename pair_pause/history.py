@@ -8,6 +8,7 @@ from datetime import date, datetime, time, timedelta
 import httpx
 
 from .analysis import InvalidAnswer, clean
+from .config import mentioned_roles
 from .insights import activity, call_report, link, relationship_context
 from .memory import ai_rows, search_tokens
 from .profiles import memories
@@ -148,6 +149,26 @@ def route(plan, question):
     return mode
 
 
+def identity_answer(cfg, question, actor):
+    """Answer direct identity questions from configuration, even with an empty archive."""
+    q = " ".join(question.casefold().strip(" ?!.").split())
+    match = re.fullmatch(r"кто (?:у нас |из нас )?(?:такой |такая |это )?(.+)", q)
+    if not match:
+        return None
+    subject = match[1]
+    both = subject in ("кто", "есть кто", "мы", "a и b", "а и б", "а и в")
+    answers = []
+    handles = getattr(cfg, "usernames", ("", ""))
+    for role, name, nick in zip("AB", cfg.names, handles, strict=True):
+        aliases = {"a", "а"} if role == "A" else {"b", "б", "в"}
+        if both or subject in (name.casefold(), nick.casefold()) or subject in aliases or (
+            subject == "я" and role == actor
+        ):
+            handle = f" (<code>{html.escape(nick)}</code>)" if nick else ""
+            answers.append(f"{role} — {html.escape(name)}{handle}")
+    return "\n".join(answers) or None
+
+
 def source_quotes(cfg, rows):
     quotes = []
     for row in rows[:3]:
@@ -223,6 +244,9 @@ class History:
     async def ask(self, question, today, actor, *, reply_id=None, previous=None):
         if not question:
             return "После @имени напиши вопрос, например «На какое время мы договорились встретиться?»"
+        identity = identity_answer(self.cfg, question, actor)
+        if identity:
+            return identity
         params = {
             "question": question,
             "today": today.isoformat(),
@@ -235,13 +259,21 @@ class History:
         if previous:
             params["previous_answer"] = previous[:1400]
         direct = None if anchor or previous else direct_mode(question)
-        if direct == "chat" and any(name.casefold() in question.casefold() for name in self.cfg.names):
+        mentions = mentioned_roles(self.cfg, question)
+        if direct == "chat" and (mentions or any(name.casefold() in question.casefold() for name in self.cfg.names)):
             direct = None
         if (not direct and not previous and not self.db.history_count(*ALL_TIME)
                 and re.search(r"(?i)\b(?:решили|договорились|переписк\w*|обсуждали|писали)\b", question)):
             return "В истории пока нет сообщений. Я начну с ваших следующих реплик в группе."
         plan = {"mode": direct} if direct else await self.ai.call(PLAN, params, 480)
         mode = route(plan, question)
+        if mode in ("recommend", "preferences") and len(mentions) == 1:
+            role, nick = next(iter(mentions.items()))
+            if re.match(
+                rf"^(?:что (?:подарить|хочет|любит) {re.escape(nick)}\b|что {re.escape(nick)} (?:хочет|любит)\b)",
+                question, re.I,
+            ):
+                plan = {**plan, "target": role}
         if mode == "chat":
             result = await self.ai.call(CHAT, params, 1100)
             return html.escape(clean(result.get("answer"), 2400))

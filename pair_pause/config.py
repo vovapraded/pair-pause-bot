@@ -1,7 +1,26 @@
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+
+def telegram_username(role):
+    value = os.getenv(f"PERSON_{role}_USERNAME", "").strip()
+    if not value:
+        return ""
+    if not re.fullmatch(r"@?[a-zA-Z0-9_]{1,32}", value):
+        raise ValueError(f"Проверьте PERSON_{role}_USERNAME.")
+    return "@" + value.removeprefix("@")
+
+
+def mentioned_roles(cfg, text):
+    """Aliases help interpret text. Only Config.author authenticates the sender."""
+    handles = getattr(cfg, "usernames", ("", ""))
+    if "@" not in text or not any(handles):
+        return {}
+    mentions = {m.casefold() for m in re.findall(r"(?<![\w@])@[a-zA-Z0-9_]+(?!\w)", text)}
+    return {role: nick for role, nick in zip("AB", handles, strict=True) if nick.casefold() in mentions}
 
 
 @dataclass(frozen=True)
@@ -19,6 +38,7 @@ class Config:
     account: str = ""
     analytics_key: str = ""
     semantic_search: bool = False
+    usernames: tuple[str, str] = ("", "")
 
     @classmethod
     def load(cls, *, telegram: bool = True):
@@ -30,6 +50,9 @@ class Config:
         account = os.environ["CF_ACCOUNT_ID"]
         if len(account) != 32 or any(c not in "0123456789abcdefABCDEF" for c in account):
             raise ValueError("CF_ACCOUNT_ID должен состоять из 32 шестнадцатеричных символов.")
+        usernames = (telegram_username("A"), telegram_username("B"))
+        if usernames[0] and usernames[0].casefold() == usernames[1].casefold():
+            raise ValueError("У участников должны быть разные Telegram-ники.")
         return cls(
             chat,
             people,
@@ -44,6 +67,7 @@ class Config:
             account,
             os.getenv("CF_ANALYTICS_TOKEN", ""),
             os.getenv("SEMANTIC_SEARCH") == "1",
+            usernames,
         )
 
     def author(self, user_id: int) -> str | None:
