@@ -9,8 +9,8 @@ from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import httpx
-from telegram import ChatPermissions, Update
-from telegram.error import BadRequest
+from telegram import ChatPermissions, MessageEntity, Update
+from telegram.error import BadRequest, RetryAfter, TimedOut
 
 from pair_pause.analysis import AI, InvalidAnswer, advice_key, read_advice
 from pair_pause.bot import MuteResult, PairBot, focus_seconds
@@ -48,7 +48,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.bot.id = 99
         self.bot.username = "test_pair_bot"
         self.members = {uid: NS(status="member", user=NS(id=uid)) for uid in self.cfg.people}
-        self.members[99] = NS(status="administrator", can_restrict_members=True)
+        self.members[99] = NS(status="administrator", can_restrict_members=True, can_delete_messages=True)
         self.bot.get_chat_member.side_effect = lambda chat, uid: self.members[uid]
         self.bot.restrict_chat_member.side_effect = self.restrict
         self.ctx = NS(bot=self.bot)
@@ -102,6 +102,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         return NS(
             update_id=update_id,
             callback_query=NS(
+                id=str(update_id),
+                data="focus:remember",
                 from_user=NS(id=uid),
                 message=NS(message_id=announcement, chat=NS(id=chat or self.cfg.chat)),
                 answer=AsyncMock(),
@@ -442,9 +444,14 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_automute_off_does_not_disable_focus(self):
         await self.app.command(self.update(1, 20, "/automute off"), self.ctx)
         await self.app.command(self.update(2, 30, "/focus 30 минут"), self.ctx)
-        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
-        await self.app.release(self.release_button(30, 3), self.ctx)
-        self.assertEqual(self.bot.restrict_chat_member.await_count, 4)
+        update = self.update(3, 20, "До вечера")
+        await self.app.message(update, self.ctx)
+        update.message.delete.assert_awaited_once()
+        await self.app.release(self.release_button(30, 4), self.ctx)
+        self.bot.send_message.return_value = NS(message_id=5000)
+        await self.app.focus.tick(self.bot)
+        self.bot.send_message.assert_awaited_once()
+        self.bot.restrict_chat_member.assert_not_awaited()
         self.assertEqual(self.mem.moderation, Moderation.OFF)
 
     async def test_automute_must_be_on_at_receipt_and_after_screening(self):
@@ -555,47 +562,262 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(arg=arg):
                 self.assertEqual(focus_seconds(arg), seconds)
 
-    async def test_focus_mutes_both_and_either_can_end_it_after_restart(self):
-        for mid, arg, seconds, clicker in ((1, "2 часа", 7200, 20), (3, "30 минут", 1800, 30)):
+    def restart(self):
+        memory = Memory(self.cfg.path, self.cfg.chat)
+        self.addCleanup(memory.db.close)
+        return PairBot(self.cfg, memory, self.ai)
+
+    async def test_focus_either_can_end_after_restart_and_stale_buttons_are_ignored(self):
+        for mid, arg, seconds, clicker in ((1, "2 часа", 7200, 20), (5, "30 минут", 1800, 30)):
             command = self.update(mid, 20, f"/focus@test_pair_bot {arg}")
             await self.app.command(command, self.ctx)
-            for uid in self.cfg.people:
-                self.assertFalse(self.members[uid].can_send_messages)
-                self.assertEqual(self.members[uid].until_date.timestamp(), STAMP + seconds)
-            announcement = command.message.reply_text.return_value
-            keyboard = announcement.edit_text.await_args.kwargs["reply_markup"].inline_keyboard
-            self.assertEqual(len(keyboard), 1)
-            self.assertEqual(keyboard[0][0].text, "Выйти из фокуса")
-            self.assertEqual(keyboard[0][0].callback_data, "pause:release")
-            fresh_db = Memory(self.cfg.path, self.cfg.chat)
-            self.addCleanup(fresh_db.db.close)
-            restarted = PairBot(self.cfg, fresh_db, self.ai)
+            self.assertEqual(self.mem.state("pause_until"), STAMP + seconds)
+            keyboard = command.message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual([row[0].callback_data for row in keyboard], ["focus:remember", "pause:release"])
+            self.assertIn("Я помню о тебе", keyboard[0][0].text)
+            self.assertEqual(keyboard[1][0].text, "Выйти из фокуса")
+            restarted = self.restart()
             for who, message_id, chat in ((40, mid + 1000, None), (30, mid + 1000, -321), (20, 999, None)):
                 await restarted.release(self.release_button(who, mid + 1, message_id, chat), self.ctx)
-                self.assertTrue(all(self.members[u].status == "restricted" for u in self.cfg.people))
+                self.assertEqual(self.mem.state("pause_until"), STAMP + seconds)
             click = self.release_button(clicker, mid + 1, mid + 1000)
             await restarted.release(click, self.ctx)
-            click.callback_query.edit_message_text.assert_awaited_once()
-            self.assertTrue(all(self.members[u].status == "member" for u in self.cfg.people))
+            await restarted.focus.tick(self.bot)
+            self.assertEqual(self.mem.state("pause_message"), 0)
+            card = self.bot.edit_message_text.await_args.kwargs
+            self.assertIn("досрочно", card["text"])
+            self.assertIsNone(card["reply_markup"])
             await self.app.command(command, self.ctx)
             self.assertEqual(command.message.reply_text.await_count, 1)
-        self.ai.screen.assert_not_awaited()
+        self.bot.restrict_chat_member.assert_not_awaited()
 
-    async def test_focus_expiry_and_stale_buttons(self):
+    async def test_focus_expiry_restores_messages_in_order_once_with_visible_history_ids(self):
+        self.members[20].status = "administrator"
+        self.members[99].can_restrict_members = False
         await self.app.command(self.update(1, 30, "/focus 1 минуту"), self.ctx)
         await self.app.command(self.update(2, 20, "/focus 2 часа"), self.ctx)
-        self.assertEqual(self.bot.restrict_chat_member.await_count, 2)
+        self.assertEqual(self.mem.state("pause_until"), STAMP + 60)
+        for mid, who, text in [(3, 30, "Куплю чай"), (4, 20, "И мёд")]:
+            update = self.update(mid, who, text)
+            def saved_before_deletion(mid=mid, text=text):
+                self.assertEqual(self.mem.db.execute(
+                    "SELECT body FROM focus_messages WHERE id=?", (mid,)
+                ).fetchone()[0], text)
+            update.message.delete.side_effect = saved_before_deletion
+            await self.app.message(update, self.ctx)
+            await self.app.message(update, self.ctx)
+            update.message.delete.assert_awaited_once()
+        self.ai.screen.assert_not_awaited()
+        self.assertEqual(self.mem.window(), [])
+        self.assertEqual(self.mem.history_rows(0, STAMP + 1), [])
+        restarted = self.restart()
+        with patch("pair_pause.bot.now", return_value=STAMP + 59):
+            await restarted.focus.tick(self.bot)
+            self.bot.send_message.assert_not_awaited()
+        self.bot.send_message.side_effect = [NS(message_id=1002), NS(message_id=1003)]
         with patch("pair_pause.bot.now", return_value=STAMP + 60):
-            old = self.release_button(30, 3, 1001)
-            await self.app.release(old, self.ctx)
-            old.callback_query.edit_message_text.assert_not_awaited()
-            # Telegram lifts the restrictions at until_date.
-            for uid in self.cfg.people:
-                self.members[uid] = NS(status="member", user=NS(id=uid))
-            await self.app.command(self.update(4, 30, "/focus 30 минут"), self.ctx)
-            await self.app.release(self.release_button(30, 5, 1001), self.ctx)
-            self.assertEqual(self.bot.restrict_chat_member.await_count, 4)
+            await restarted.focus.tick(self.bot)
+            await self.restart().focus.tick(self.bot)
+            await restarted.release(self.release_button(30, 5, 1001), self.ctx)
+            sent = [c.kwargs["text"] for c in self.bot.send_message.await_args_list]
+            self.assertEqual(len(sent), 2)
+            self.assertIn("Второй\nКуплю чай", sent[0])
+            self.assertIn("Первый\nИ мёд", sent[1])
+            rows = self.mem.history_rows(0, STAMP + 1)
+            self.assertEqual([(r["id"], r["actor"], r["text"]) for r in rows],
+                             [(1002, "B", "Куплю чай"), (1003, "A", "И мёд")])
+            self.assertEqual(self.mem.history_hits(0, STAMP + 1, "Куплю"), [1002])
+            self.assertEqual(self.mem.window(), [])
+            await restarted.message(update, self.ctx)
+            self.assertEqual(self.mem.history_count(0, STAMP + 1), 2)
+            question = self.update(5, 30, "@test_pair_bot Что купим?")
+            question.message.reply_to_message = self.update(1002, 99, sent[0]).message
+            restarted.history.ask = AsyncMock(return_value="Чай")
+            await restarted.message(question, self.ctx)
+            self.assertEqual(restarted.history.ask.await_args.kwargs["reply_id"], 1002)
+            await restarted.command(self.update(6, 30, "/focus 30 минут"), self.ctx)
+            await restarted.release(self.release_button(30, 7, 1001), self.ctx)
             self.assertEqual(self.mem.state("pause_until"), STAMP + 60 + 1800)
+
+    async def test_focus_tap_log_is_scoped_ordered_and_kept_on_exit(self):
+        await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        for click in (
+            self.release_button(50, 2, 1001),
+            self.release_button(20, 3, 1001, -456),
+            self.release_button(30, 4, 4444),
+        ):
+            await self.app.focus.callback(click, self.ctx)
+        await self.app.focus.tick(self.bot)
+        self.bot.edit_message_text.assert_not_awaited()
+        first = self.release_button(30, 5, 1001)
+        await self.app.focus.callback(first, self.ctx)
+        await self.app.focus.callback(first, self.ctx)
+        await self.app.focus.tick(self.bot)
+        active = self.bot.edit_message_text.await_args.kwargs
+        self.assertEqual(active["message_id"], 1001)
+        self.assertEqual(active["text"].count("Второй"), 1)
+        self.assertEqual(len(active["reply_markup"].inline_keyboard), 2)
+        restarted = self.restart()
+        with patch("pair_pause.bot.now", return_value=STAMP + 12):
+            for idx in (6, 7):
+                await restarted.focus.callback(self.release_button(20, idx, 1001), self.ctx)
+            await restarted.release(self.release_button(30, 8, 1001), self.ctx)
+            await restarted.focus.tick(self.bot)
+            await restarted.focus.callback(self.release_button(20, 9, 1001), self.ctx)
+            await restarted.focus.tick(self.bot)
+        final = self.bot.edit_message_text.await_args.kwargs
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        self.assertIn("досрочно", final["text"])
+        self.assertIsNone(final["reply_markup"])
+        self.assertEqual(final["text"].splitlines()[-3:], [
+            "15.01 08:00:00 · Второй", "15.01 08:00:12 · Первый", "15.01 08:00:12 · Первый",
+        ])
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_focus_long_timeline_is_pageable_after_expiry(self):
+        await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        with self.mem.db:
+            self.mem.db.executemany(
+                "INSERT INTO focus_taps VALUES (?,1001,?,?)",
+                [(str(i), STAMP, "A") for i in range(250)] + [("last", STAMP + 10, "B")],
+            )
+        with patch("pair_pause.bot.now", return_value=STAMP + 60):
+            await self.app.focus.tick(self.bot)
+            latest = self.bot.edit_message_text.await_args.kwargs
+            self.assertLessEqual(len(latest["text"]), 4096)
+            self.assertIn("Второй", latest["text"])
+            self.assertEqual(len(latest["reply_markup"].inline_keyboard), 1)
+            click = self.release_button(30, 302, 1001)
+            click.callback_query.data = latest["reply_markup"].inline_keyboard[0][0].callback_data
+            await self.app.focus.callback(click, self.ctx)
+            await self.app.focus.tick(self.bot)
+            previous = self.bot.edit_message_text.await_args.kwargs
+            self.assertLessEqual(len(previous["text"]), 4096)
+            self.assertNotIn("Второй", previous["text"])
+            self.assertIn("Первый", previous["text"])
+            self.assertIn("завершён", previous["text"])
+
+    async def test_focus_worker_wakes_on_remember_and_exit_without_more_chat_messages(self):
+        edited = asyncio.Event()
+        delivered = asyncio.Event()
+
+        async def edit(**kwargs):
+            edited.set()
+
+        async def send(**kwargs):
+            delivered.set()
+            return NS(message_id=3000)
+
+        self.bot.edit_message_text.side_effect = edit
+        self.bot.send_message.side_effect = send
+        worker = asyncio.create_task(self.app.focus.run(self.bot))
+        try:
+            await asyncio.sleep(0)
+            await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+            await self.app.message(self.update(2, 20, "На потом"), self.ctx)
+            await self.app.focus.callback(self.release_button(30, 3, 1001), self.ctx)
+            await asyncio.wait_for(edited.wait(), 2)
+            self.assertFalse(delivered.is_set())
+            await self.app.release(self.release_button(30, 4, 1001), self.ctx)
+            await asyncio.wait_for(delivered.wait(), 2)
+            self.bot.send_message.assert_awaited_once()
+            self.assertEqual(self.mem.history_count(0, STAMP + 1), 1)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_focus_only_captures_new_pair_messages_and_replayable_content(self):
+        await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        older = self.update(2, 30, "Правка").message
+        older.edit_date = older.date
+        await self.app.message(NS(message=None, edited_message=older, update_id=3), self.ctx)
+        older.delete.assert_not_awaited()
+        for update in (self.update(4, 20, "Текст", -1), self.update(5, 40, "Текст"), self.update(6, 20, None)):
+            await self.app.message(update, self.ctx)
+            update.message.delete.assert_not_awaited()
+        voice = self.update(7, 30, None)
+        voice.message.voice = NS(file_id="voice-id")
+        await self.app.message(voice, self.ctx)
+        voice.message.delete.assert_awaited_once()
+        self.bot.send_voice.return_value = NS(message_id=1002)
+        with patch("pair_pause.bot.now", return_value=STAMP + 60):
+            await self.app.focus.tick(self.bot)
+        self.assertEqual(self.bot.send_voice.await_args.kwargs["voice"], "voice-id")
+        self.assertIn("Второй", self.bot.send_voice.await_args.kwargs["caption"])
+
+    async def test_focus_deletion_refusal_and_timeout_do_not_lose_or_duplicate_text(self):
+        await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        refused = self.update(2, 20, "Останется в чате")
+        refused.message.delete.side_effect = BadRequest("not enough rights")
+        await self.app.message(refused, self.ctx)
+        refused.message.reply_text.assert_awaited_once()
+        delayed = self.update(3, 30, "Вернётся позже")
+        delayed.message.delete.side_effect = TimedOut()
+        await self.app.message(delayed, self.ctx)
+        self.bot.delete_message.side_effect = BadRequest("Message to delete not found")
+        self.bot.edit_message_text.side_effect = BadRequest("Message to edit not found")
+        self.bot.send_message.return_value = NS(message_id=5000)
+        with patch("pair_pause.bot.now", return_value=STAMP + 66):
+            await self.restart().focus.tick(self.bot)
+        self.bot.delete_message.assert_awaited_once_with(self.cfg.chat, 3)
+        self.bot.send_message.assert_awaited_once()
+        self.assertIn("Вернётся позже", self.bot.send_message.await_args.kwargs["text"])
+        self.assertEqual([r["id"] for r in self.mem.history_rows(0, STAMP + 1)], [2, 5000])
+
+    async def test_focus_retry_resumes_from_first_unsent_message_and_preserves_format(self):
+        await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        photo = self.update(2, 20, None)
+        photo.message.photo = [NS(file_id="small"), NS(file_id="large")]
+        photo.message.caption = "Кот"
+        photo.message.caption_entities = (MessageEntity("bold", 0, 3),)
+        photo.message.has_media_spoiler = True
+        photo.message.is_topic_message = True
+        photo.message.message_thread_id = 17
+        await self.app.message(photo, self.ctx)
+        photo.message.delete.assert_awaited_once()
+        await self.app.message(self.update(3, 30, "Д" * 4096), self.ctx)
+        await self.app.message(self.update(4, 30, "Конец"), self.ctx)
+        self.bot.send_photo.return_value = NS(message_id=2001)
+        self.bot.send_message.side_effect = [
+            NS(message_id=2002), RetryAfter(12), NS(message_id=2003), NS(message_id=2004)
+        ]
+        with patch("pair_pause.bot.now", return_value=STAMP + 60):
+            await self.app.focus.tick(self.bot)
+            await self.restart().focus.tick(self.bot)
+        self.assertEqual(self.bot.send_message.await_count, 2)
+        with patch("pair_pause.bot.now", return_value=STAMP + 72):
+            await self.restart().focus.tick(self.bot)
+        self.bot.send_photo.assert_awaited_once()
+        kwargs = self.bot.send_photo.await_args.kwargs
+        self.assertEqual(kwargs["photo"], "large")
+        self.assertTrue(kwargs["has_spoiler"])
+        self.assertEqual(kwargs["message_thread_id"], 17)
+        self.assertEqual(kwargs["caption_entities"][0].offset, kwargs["caption"].index("Кот"))
+        texts = [call.kwargs["text"] for call in self.bot.send_message.await_args_list]
+        self.assertEqual(len(texts), 4)
+        self.assertIn("Второй", texts[0])
+        self.assertEqual(texts[1:3], ["Д" * 4096] * 2)
+        self.assertIn("Конец", texts[3])
+        self.assertEqual([r["id"] for r in self.mem.history_rows(0, STAMP + 1)], [2001, 2003, 2004])
+
+    async def test_focus_rejected_media_does_not_block_queue_or_repeat_long_caption(self):
+        await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        doc = self.update(2, 20, None)
+        doc.message.document = NS(file_id="file")
+        doc.message.caption = "А" * 1500
+        await self.app.message(doc, self.ctx)
+        await self.app.message(self.update(3, 30, "Ответ"), self.ctx)
+        self.bot.send_document.side_effect = [BadRequest("file unavailable"), NS(message_id=5004)]
+        self.bot.send_message.side_effect = [NS(message_id=i) for i in (5001, 5002, 5003)]
+        with patch("pair_pause.bot.now", return_value=STAMP + 60):
+            await self.app.focus.tick(self.bot)
+        self.assertIn("А" * 1500, self.bot.send_message.await_args_list[0].kwargs["text"])
+        self.assertIn("Ответ", self.bot.send_message.await_args.kwargs["text"])
+        with patch("pair_pause.bot.now", return_value=STAMP + 3660):
+            await self.restart().focus.tick(self.bot)
+        self.assertEqual(self.bot.send_message.await_count, 3)
+        self.assertEqual(self.bot.send_document.await_count, 2)
+        self.assertEqual(self.mem.history_count(0, STAMP + 1), 2)
 
     async def test_focus_rejects_bad_input_foreign_chat_and_missing_rights(self):
         for who, chat in ((20, -1234), (40, self.cfg.chat)):
@@ -606,11 +828,11 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await self.app.command(invalid, self.ctx)
         self.assertIn("/focus 30 минут", invalid.message.reply_text.await_args.args[0])
         self.bot.get_chat_member.assert_not_awaited()
-        self.members[30].status = "administrator"
+        self.members[99].can_delete_messages = False
         msg = self.update(3, 20, "/focus 2 часа")
         await self.app.command(msg, self.ctx)
         self.bot.restrict_chat_member.assert_not_awaited()
-        self.assertIn("Не удалось", msg.message.reply_text.return_value.edit_text.await_args.args[0])
+        self.assertIn("Удаление сообщений", msg.message.reply_text.await_args.args[0])
         self.assertEqual(self.mem.state("pause_message"), 0)
         self.assertLessEqual(self.mem.state("pause_until"), STAMP)
 
@@ -630,25 +852,10 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.bot.restrict_chat_member.assert_not_awaited()
         self.assertEqual(self.mem.state("pause_until"), 0)
 
-    async def test_focus_rollback_keeps_the_exit_button_if_one_mute_remains(self):
-        def partial_mute(chat, uid, permissions, **kwargs):
-            if uid == 30 or permissions.can_send_messages:
-                raise BadRequest("failed")
-            return self.restrict(chat, uid, permissions, **kwargs)
-
-        self.bot.restrict_chat_member.side_effect = partial_mute
-        command = self.update(1, 20, "/focus 30 минут")
-        await self.app.command(command, self.ctx)
-        edited = command.message.reply_text.return_value.edit_text.await_args
-        self.assertIn("Не удалось подтвердить", edited.args[0])
-        self.assertEqual(edited.kwargs["reply_markup"].inline_keyboard[0][0].text, "Выйти из фокуса")
-        self.assertEqual(self.members[20].status, "restricted")
-        self.bot.restrict_chat_member.side_effect = self.restrict
-        await self.app.release(self.release_button(20, 2, 1001), self.ctx)
-        self.assertTrue(all(self.members[u].status == "member" for u in self.cfg.people))
-
-    async def test_partial_focus_exit_can_be_retried_without_restarting_moderation(self):
-        await self.app.command(self.update(1, 20, "/focus 2 часа"), self.ctx)
+    async def test_legacy_partial_focus_exit_can_be_retried_without_restarting_moderation(self):
+        # A previous release stored Telegram restrictions without a delivery queue.
+        self.mem.set_states(pause_message=1001, pause_is_focus=1, pause_until=STAMP + 7200)
+        await self.app.mute_pair(self.bot, "supergroup", STAMP + 7200)
         self.bot.restrict_chat_member.side_effect = [True, BadRequest("failed")]
         click = self.release_button(20, 2, 1001)
         await self.app.release(click, self.ctx)

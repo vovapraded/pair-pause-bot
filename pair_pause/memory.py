@@ -188,6 +188,20 @@ class Memory:
         with self.db:
             return self._write_history(rows, importing=True)
 
+    def finish_focus_message(self, source, visible):
+        """Publish the original words under the visible Telegram ID, outside moderation."""
+        with self.db:
+            row = self.db.execute(
+                "SELECT actor,stamp,body FROM focus_messages WHERE id=?", (source,)
+            ).fetchone()
+            if row["body"]:
+                self._write_history([
+                    dict(id=visible, actor=row["actor"], stamp=row["stamp"], text=row["body"], edited_at=None)
+                ])
+            if source != visible:
+                self.db.execute("INSERT INTO focus_delivered VALUES (?,?)", (source, visible))
+            self.db.execute("DELETE FROM focus_messages WHERE id=?", (source,))
+
     def exclude_message(self, mid, actor, stamp, changed):
         with self.db:
             self._write_history([dict(id=mid, actor=actor, stamp=stamp, text="", edited_at=changed)])

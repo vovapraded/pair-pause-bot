@@ -27,6 +27,7 @@ from telegram.ext import (
 from .analysis import AI, InvalidAnswer, advice_key
 from .config import Config
 from .diary import Diary
+from .focus import Focus
 from .history import History
 from .horoscope import Horoscope
 from .memory import Memory, Moderation, ai_rows
@@ -43,9 +44,6 @@ FEEDBACK = InlineKeyboardMarkup(
 )
 ADDRESS = re.compile(r"^\s*@(\w+)\b[\s,:!]*(.*)\Z", re.I | re.S)
 FOCUS_DURATION = re.compile(r"([0-9]{1,6})\s*(мин(?:ут[ауы]?|\.)?|ч(?:ас(?:а|ов)?|\.)?)", re.I)
-FOCUS_KEYBOARD = InlineKeyboardMarkup(
-    [[InlineKeyboardButton("Выйти из фокуса", callback_data="pause:release")]]
-)
 MODERATION_LABELS = {
     Moderation.MUTE: "Мут и советы",
     Moderation.ADVICE: "Пауза и советы без мута",
@@ -58,7 +56,7 @@ MODERATION_ARGS = {
 }
 HELP = """Я помогаю взять паузу в споре.
 /automute — выбрать реакцию на агрессию. Можно оставить советы без мута или совсем отключить проверку.
-/focus 30 минут или /focus 2 часа — отключить сообщения для вас двоих. Выйти может каждый.
+/focus 30 минут или /focus 2 часа — я удалю ваши сообщения и верну их в чат после фокуса. Нажмите «Я помню о тебе ❤️» или завершите фокус досрочно.
 /horoscope — время тихого гороскопа для двоих. Изменить его можно через /horoscope 09:30.
 /checkin — время вечернего опроса. Изменить: /checkin 22:45.
 /diary — запись за сегодня. Для просмотра и правки другого дня: /diary ДД.ММ.ГГГГ.
@@ -127,6 +125,7 @@ class PairBot:
         self.screen_slots = asyncio.Semaphore(3)
         self.followup_slots = asyncio.Semaphore(2)
         self.pause_lock = asyncio.Lock()
+        self.focus = Focus(cfg, db, self.pause_lock, lambda: now())
 
     def actor(self, update):
         m = update.message or update.edited_message
@@ -155,7 +154,14 @@ class PairBot:
             await msg.reply_text(text, reply_markup=keyboard)
             return
         elif cmd == "/focus":
-            await self.focus(msg, context.bot, arg, update.update_id)
+            seconds = focus_seconds(arg)
+            if not seconds:
+                await msg.reply_text(
+                    "Укажи длительность целым числом минут или часов, от 1 минуты до 366 дней. "
+                    "Например, /focus 2 часа или /focus 30 минут."
+                )
+                return
+            await self.focus.start(msg, context.bot, seconds, update.update_id)
             return
         elif cmd == "/checkin":
             answer = self.diary.settings(arg)
@@ -317,7 +323,10 @@ class PairBot:
                     parent = getattr(msg, "reply_to_message", None)
                     reply_id = parent.message_id if parent and parent.chat_id == self.cfg.chat else None
                     previous = None
-                    if reply_id and getattr(getattr(parent, "from_user", None), "id", None) == bot.id:
+                    if (
+                        reply_id and getattr(getattr(parent, "from_user", None), "id", None) == bot.id
+                        and not self.focus.restored(reply_id)
+                    ):
                         previous = parent.text
                         reply_id = None
                     answer = await self.history.ask(question, today, actor, reply_id=reply_id, previous=previous)
@@ -391,51 +400,6 @@ class PairBot:
             **opts,
         )
 
-    async def focus(self, msg, bot, arg, update_id):
-        seconds = focus_seconds(arg)
-        if not seconds:
-            await msg.reply_text(
-                "Укажи длительность целым числом минут или часов, от 1 минуты до 366 дней. "
-                "Например, /focus 2 часа или /focus 30 минут."
-            )
-            return
-        async with self.pause_lock:
-            if msg.message_id <= self.db.state("focus_command"):
-                return
-            current = now()
-            if self.db.state("pause_until") > current or any(
-                self.db.state(f"mute_{uid}") > current for uid in self.cfg.people
-            ):
-                await msg.reply_text("Сейчас уже идёт пауза. После неё можно начать новый фокус.")
-                return
-            deadline = current + seconds
-            end = datetime.fromtimestamp(deadline, self.cfg.zone).strftime("%H:%M (%d.%m.%Y)")
-            # Publish the exit button before restricting either participant.
-            announcement = await msg.reply_text(f"🎯 Включаю фокус до {end}.", reply_markup=FOCUS_KEYBOARD)
-            self.db.set_states(
-                pause_until=deadline,
-                pause_message=announcement.message_id,
-                pause_is_focus=1,
-                pause_trigger_update=update_id,
-                release_update=0,
-                focus_command=msg.message_id,
-            )
-            result = await self.mute_pair(bot, msg.chat.type, deadline)
-            if result is MuteResult.UNAVAILABLE:
-                self.reopen_pause(now(), update_id)
-                self.db.state_set("pause_message", 0)
-                await announcement.edit_text(
-                    "Не удалось включить фокус. Нужна супергруппа, где вы оба обычные участники "
-                    "и у бота есть право ограничивать участников."
-                )
-                return
-            text = (
-                f"🎯 Фокус до {end}. Каждый из вас может завершить его для обоих."
-                if result is MuteResult.MUTED
-                else "Не удалось подтвердить мут у обоих. Если ограничение осталось, нажмите кнопку выхода."
-            )
-            await announcement.edit_text(text, reply_markup=FOCUS_KEYBOARD)
-
     async def feedback(self, update, context):
         query = update.callback_query
         msg = query.message
@@ -494,6 +458,10 @@ class PairBot:
                 await query.answer("Эта пауза уже закончилась.")
                 return
             focus = self.db.state("pause_is_focus")
+            if focus and self.focus.end_early(msg.message_id, current, update.update_id):
+                await query.answer("Фокус завершён.")
+                return
+            # A focus started on an older release may still hold real Telegram restrictions.
             if not focus and uid == self.db.state("pause_author"):
                 await query.answer("Снять эту паузу может второй участник.", show_alert=True)
                 return
@@ -589,6 +557,8 @@ class PairBot:
             return
         msg = update.message or update.edited_message
         edited = update.message is None
+        if self.focus.known(msg.message_id):
+            return
         if await self.diary.note_reply(msg, edited, actor):
             return
         if self.db.is_draft(msg.message_id):
@@ -610,6 +580,8 @@ class PairBot:
             and topic_id(msg) == self.db.state(f"translate_topic_{actor}")
         ):
             await self.start_translation(update, context, actor, body, dispatch)
+            return
+        if not edited and not directed and await self.focus.capture(msg, actor, topic_id(msg)):
             return
         if directed or not body or body.startswith("/"):
             if edited:
@@ -735,6 +707,7 @@ def main():
             await asyncio.sleep(60)
 
     async def start(app):
+        app.bot_data["focus"] = asyncio.create_task(handlers.focus.run(app.bot))
         app.bot_data["prune"] = asyncio.create_task(prune_loop())
         app.bot_data["quota"] = asyncio.create_task(handlers.quota.monitor(app.bot))
         app.bot_data["diary"] = asyncio.create_task(handlers.diary.run(app.bot))
@@ -745,7 +718,7 @@ def main():
                 [
                     ("help", "Как работает бот"),
                     ("automute", "Реакция на агрессию — мут, советы или отключение"),
-                    ("focus", "Отключить сообщения для двоих на заданное время"),
+                    ("focus", "Отложить сообщения до конца фокуса"),
                     ("horoscope", "Время ежедневного гороскопа для двоих"),
                     ("translate", "Сказать следующую фразу нежнее"),
                     ("summary", "Итоги дня по переписке"),
@@ -763,7 +736,8 @@ def main():
             LOG.warning("Command menu unavailable (%s)", type(exc).__name__)
 
     async def stop(app):
-        tasks = [app.bot_data[k] for k in ("prune", "quota", "horoscope", "diary", "semantic") if k in app.bot_data]
+        keys = ("prune", "quota", "horoscope", "diary", "semantic", "focus")
+        tasks = [app.bot_data[k] for k in keys if k in app.bot_data]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -798,7 +772,8 @@ def main():
         MessageHandler(
             target
             & (
-                (filters.UpdateType.MESSAGE & ~filters.COMMAND & (filters.TEXT | filters.CAPTION))
+                (filters.UpdateType.MESSAGE & ~filters.COMMAND
+                 & (filters.TEXT | filters.CAPTION | filters.ATTACHMENT))
                 | filters.UpdateType.EDITED_MESSAGE
             ),
             partial(handlers.message, dispatch=True),
@@ -819,6 +794,7 @@ def main():
     app.add_error_handler(handlers.error)
     app.add_handler(CallbackQueryHandler(handlers.moderation_callback, pattern=r"^automute:[0-9]+:[012]$"))
     app.add_handler(CallbackQueryHandler(handlers.feedback, pattern=r"^pause:(yes|no)$"))
+    app.add_handler(CallbackQueryHandler(handlers.focus.callback, pattern=r"^focus:(remember|page:[0-9]{1,9})$"))
     app.add_handler(CallbackQueryHandler(handlers.release, pattern=r"^pause:release$"))
     app.add_handler(
         ChatMemberHandler(handlers.member_changed, ChatMemberHandler.CHAT_MEMBER, chat_id=cfg.chat)
