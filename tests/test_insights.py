@@ -59,6 +59,8 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
     async def test_self_recommendations_keep_the_asker_even_in_reply_to_partner(self):
         self.add(1, "Обожаю театр.")
         self.add(2, "Хочу выучить испанский.", 10, "B")
+        self.add(3, "Хочу подарить тебе курс испанского.", 20)
+        self.add(4, "Тебе советую разговорный клуб.", 30)
         self.history.semantic.search = AsyncMock(return_value=[[1]])
         for question, mode in (
             ("Что себе подарить на Новый год?", "chat"),
@@ -68,7 +70,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(question=question):
                 self.ai.call.side_effect = [
                     {"mode": mode, "target": None},
-                    {"points": [{"text": "Театр", "quote": "Обожаю театр", "id": 1}], "advice": "Билет"},
+                    {"points": [{"quote": "Обожаю театр", "id": 1}], "advice": "Билет"},
                 ]
                 answer = await self.history.ask(question, DAY, "A", reply_id=2)
                 payload = self.ai.call.await_args.args[1]
@@ -76,6 +78,15 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.history.semantic.search.await_args.kwargs["actor"], "A")
                 self.assertEqual([m["id"] for m in payload["messages"]], [1])
                 self.assertIn("Билет", answer)
+                self.assertIn("«Обожаю театр.»", answer)
+
+    async def test_self_gift_fallback_excludes_suggestions_to_the_partner(self):
+        self.add(1, "Хочу подарить тебе лыжи")
+        self.add(2, "Давно мечтаю о велосипеде", 20)
+        self.ai.call.side_effect = [{"mode": "recommend"}, httpx.ReadTimeout("timeout")]
+        answer = await self.history.ask("Что подарить себе?", DAY, "A")
+        self.assertIn("велосипеде", answer)
+        self.assertNotIn("лыжи", answer)
 
     async def test_self_gift_without_own_history_does_not_borrow_partners_wishes(self):
         self.add(1, "Мечтаю о поездке в горы.", actor="B")
