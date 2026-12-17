@@ -9,11 +9,23 @@ SELF, PARENT, REPLY = 20, 18, 14
 NEIGHBOR_WEIGHTS = (8, 4, 3, 2, 1)
 RADIUS = len(NEIGHBOR_WEIGHTS)
 PARENT_DEPTH, REPLY_LIMIT = 3, 5
-INDEX_VERSION = "dialogue_v2"
+INDEX_VERSION = "dialogue_v3"
+
+
+def archive_id(source, message_id):
+    """Reserve the high bits for an archive. Live Telegram IDs stay unchanged."""
+    if not (0 < source < 2**21 and 0 < message_id < 2**32):
+        raise ValueError("Invalid archive or message ID")
+    return (source << 32) | message_id
+
+
+def source_id(mid):
+    return mid >> 32
 
 
 def initialize(db):
     db.executescript("""
+        CREATE INDEX IF NOT EXISTS history_source_stamp ON history((id >> 32),stamp);
         CREATE TABLE IF NOT EXISTS history_replies (
             child INTEGER PRIMARY KEY, parent INTEGER NOT NULL CHECK(parent>0 AND parent<child));
         CREATE INDEX IF NOT EXISTS history_parent ON history_replies(parent);
@@ -36,7 +48,7 @@ def initialize(db):
     if not db.execute("SELECT 1 FROM state WHERE k=?", (INDEX_VERSION,)).fetchone():
         with db:
             rebuild(db)
-            db.execute("DELETE FROM state WHERE k='dialogue_v1'")
+            db.execute("DELETE FROM state WHERE k IN ('dialogue_v1','dialogue_v2')")
             db.execute("INSERT OR IGNORE INTO state VALUES (?,1)", (INDEX_VERSION,))
 
 
@@ -57,7 +69,7 @@ def _replies(db, where="", args=()):
     for child, parent in db.execute(
         """SELECT r.child,r.parent FROM history_replies r
            JOIN history a ON a.id=r.child AND a.text!=''
-           JOIN history b ON b.id=r.parent AND b.text!='' """ + where, args
+           JOIN history b ON b.id=r.parent AND b.text!='' AND (r.child >> 32)=(r.parent >> 32) """ + where, args
     ):
         yield child, parent, PARENT
         yield parent, child, REPLY
@@ -147,8 +159,9 @@ def refresh_embeddings(db, members):
 def rebuild(db):
     """Build both local indexes in the caller's transaction, without calling a model."""
     db.execute("DELETE FROM dialogue_context")
-    turns = db.execute("SELECT id,stamp FROM history WHERE text!='' ORDER BY stamp,id").fetchall()
-    _insert(db, _windows(turns))
+    turns = db.execute("SELECT id,stamp FROM history WHERE text!='' ORDER BY (id >> 32),stamp,id")
+    for _, group in groupby(turns, key=lambda row: source_id(row[0])):
+        _insert(db, _windows(list(group)))
     _insert(db, _replies(db))
     _vectors(db)
 
@@ -166,12 +179,12 @@ def refresh(db, changed):
         stamp = row[0]
         # Affected anchors need another full radius for their outer edges.
         before = db.execute(
-            """SELECT id,stamp FROM history WHERE text!='' AND (stamp,id)<(?,?)
-               ORDER BY stamp DESC,id DESC LIMIT ?""", (stamp, mid, 2 * RADIUS)
+            """SELECT id,stamp FROM history WHERE text!='' AND (id >> 32)=? AND (stamp,id)<(?,?)
+               ORDER BY stamp DESC,id DESC LIMIT ?""", (source_id(mid), stamp, mid, 2 * RADIUS)
         ).fetchall()
         after = db.execute(
-            """SELECT id,stamp FROM history WHERE text!='' AND (stamp,id)>=(?,?)
-               ORDER BY stamp,id LIMIT ?""", (stamp, mid, 2 * RADIUS + 1)
+            """SELECT id,stamp FROM history WHERE text!='' AND (id >> 32)=? AND (stamp,id)>=(?,?)
+               ORDER BY stamp,id LIMIT ?""", (source_id(mid), stamp, mid, 2 * RADIUS + 1)
         ).fetchall()
         turns = [*reversed(before), *after]
         following = after[1:] if after and after[0][0] == mid else after
@@ -186,7 +199,7 @@ def refresh(db, changed):
 
 
 def record_reply(db, child, parent):
-    if type(parent) is int and 0 < parent < child:
+    if type(parent) is int and 0 < parent < child and source_id(child) == source_id(parent):
         added = db.execute("INSERT OR IGNORE INTO history_replies VALUES(?,?)", (child, parent)).rowcount
         if added:
             edges = list(_replies(db, "WHERE r.child=?", (child,)))
@@ -227,7 +240,7 @@ def mark_replies(db, messages):
         for child, parent in db.execute(
             f"SELECT child,parent FROM history_replies WHERE child IN ({places})", batch
         ):
-            if parent in by_id:
+            if parent in by_id and source_id(child) == source_id(parent):
                 by_id[child]["reply_to_id"] = parent
 
 

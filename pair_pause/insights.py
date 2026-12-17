@@ -2,9 +2,10 @@
 
 import html
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
+from .dialogue import source_id
 from .profiles import spread
 
 CALL = re.compile(r"\b(?:созв[ао]н\w*|(?:пере|по|до|видео)?звон\w*|(?:набер|набир)\w*|трубк\w*|фейстайм\w*|facetime)\b")
@@ -55,7 +56,17 @@ TOPICS = {
 def link(cfg, mid, when):
     group = str(cfg.chat)
     label = when.strftime("%d.%m %H:%M")
+    if source := source_id(mid):
+        return f"архив {source} · {label}"
     return f'<a href="https://t.me/c/{group[4:]}/{mid}">{label}</a>' if group.startswith("-100") else label
+
+
+def conversations(rows):
+    """Keep local reply sequences separate while scanning the pair's combined timeline."""
+    chats = defaultdict(list)
+    for row in rows:
+        chats[source_id(row["id"])].append(row)
+    return chats
 
 
 def histogram(hours):
@@ -87,12 +98,18 @@ def agreed_now(rows, i, text):
 def call_report(rows, cfg):
     mentions = 0
     events, attempts, agreements = [], [], []
-    for i, row in enumerate(rows):
+    chats = conversations(rows)
+    positions = Counter()
+    last_attempt = {}
+    for row in rows:
+        source = source_id(row["id"])
+        i = positions[source]
+        positions[source] += 1
         text = " ".join(row["text"].lower().split())
         if not CALL.search(text):
             continue
         mentions += 1
-        accepted = agreed_now(rows, i, text)
+        accepted = agreed_now(chats[source], i, text)
         if accepted and (not agreements or accepted["stamp"] - agreements[-1]["stamp"] > 45 * 60):
             agreements.append(accepted)
         if EXCLUDE.search(text):
@@ -101,6 +118,7 @@ def call_report(rows, cfg):
         when = datetime.fromtimestamp(stamp, cfg.zone)
         if DIAL.fullmatch(text):
             attempts.append(when)
+            last_attempt[source] = when
             continue
         if not (STARTED.search(text) or AFTER.search(text)):
             continue
@@ -116,8 +134,9 @@ def call_report(rows, cfg):
             if hour is not None and (explicit or event["hour"] is None):
                 event.update(hour=hour, id=row["id"], when=when)
             continue
-        if hour is None and attempts and 0 <= stamp - attempts[-1].timestamp() <= 45 * 60:
-            hour = attempts[-1].hour
+        attempt = last_attempt.get(source)
+        if hour is None and attempt and 0 <= stamp - attempt.timestamp() <= 45 * 60:
+            hour = attempt.hour
         events.append({"id": row["id"], "when": when, "last": stamp, "hour": hour})
 
     hours = [e["hour"] for e in events if e["hour"] is not None]
@@ -182,14 +201,14 @@ def relationship_context(db, rows, start, end, zone, conflicts):
     samples = {}
     episodes = []
     topics = Counter()
-    for index, row in enumerate(rows):
+    for row in rows:
         if conflicts and CONFLICT.search(row["text"]) and (
             not episodes or row["stamp"] - episodes[-1]["stamp"] > 3600
         ):
             episodes.append(row)
             nearby = " ".join(
-                r["text"].casefold() for r in rows[max(0, index - 6):index + 7]
-                if abs(r["stamp"] - row["stamp"]) <= 15 * 60
+                r["text"].casefold()
+                for r in db.history_context(row["id"], start, end, radius=6, window_seconds=15 * 60)
             )
             topics.update(topic for topic, pattern in TOPICS.items() if pattern.search(nearby))
     for lo, hi in ([(first, last)] if first == last else [(first, middle - timedelta(days=1)), (middle, last)]):

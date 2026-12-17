@@ -33,7 +33,7 @@ PERSONAL_INTEREST = re.compile(
 
 def personal_statement(text, gender):
     """Reject likely questions to someone else even without a question mark."""
-    if "?" in text or "？" in text or FOR_PARTNER.search(text):
+    if text.startswith("[Переслано] ") or "?" in text or "？" in text or FOR_PARTNER.search(text):
         return False
     if gender:
         other = "хотела" if gender == "мужской" else "хотел"

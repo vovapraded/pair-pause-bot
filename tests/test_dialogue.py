@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from pair_pause import dialogue
-from pair_pause.history import ALL_TIME, History
+from pair_pause.history import ALL_TIME, History, source_quotes
 from pair_pause.import_replies import load, manifest
 from pair_pause.memory import Memory
 from pair_pause.semantic import DIM, SemanticIndex, nearest
@@ -44,6 +44,44 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
         with self.db:
             self.db.executemany("INSERT INTO bge_m3 VALUES(?,?)", ((i, v.tobytes()) for i, v in values))
             dialogue.refresh_embeddings(self.db, [i for i, _ in values])
+
+    def test_interleaved_archives_keep_their_own_ids_context_replies_and_vectors(self):
+        first = dialogue.archive_id(1, 1)
+        second = dialogue.archive_id(1, 2)
+        other = dialogue.archive_id(2, 1)
+        self.add(1, 100, "Группа")
+        self.add(first, 100, "Керамика")
+        self.add(other, 101, "Гитара", parent=first)
+        self.add(second, 102, "Хочу попробовать", "B", first)
+        self.seed((1, vector(1)), (first, vector(2)), (other, vector(3)), (second, vector(4)))
+        self.add(2, 101, "В группе", parent=1)
+        edges, vectors = self.edges(), self.vectors()
+        self.assertTrue(all(dialogue.source_id(a) == dialogue.source_id(b) for a, b, _ in edges))
+        self.assertIn((second, first, dialogue.PARENT), edges)
+        self.assertEqual(dict(self.db.execute("SELECT * FROM history_replies")), {second: first, 2: 1})
+        self.assertEqual(set(np.flatnonzero(np.frombuffer(vectors[first], dtype=np.int8))), {2, 4})
+        self.assertEqual(self.mem.history_hits(*ALL_TIME, "керамика"), [first])
+        self.assertEqual(self.mem.history_count(*ALL_TIME), 5)
+        self.assertEqual([r["id"] for r in self.mem.history_context(1, *ALL_TIME)], [1, 2])
+        rows = self.mem.history_context(second, *ALL_TIME, window_seconds=None)
+        self.assertEqual([r["id"] for r in rows], [first, second])
+        answer = self.history.personal_messages(rows, *ALL_TIME, 220)[1]
+        self.assertEqual(answer["archive"], 1)
+        self.assertEqual(answer["reply_chain"], [{"actor": "A", "text": "Керамика"}])
+        self.cfg.chat = -100123456
+        quotes = source_quotes(self.cfg, rows)
+        self.assertIn("архив 1", quotes)
+        self.assertNotIn("t.me", quotes)
+        self.assertIn("t.me/c/123456/1", source_quotes(self.cfg, self.mem.history_context(1, *ALL_TIME)))
+        with self.db:
+            dialogue.rebuild(self.db)
+        self.assertEqual(self.edges(), edges)
+        self.assertEqual(self.vectors(), vectors)
+
+    def test_archive_ids_reject_overflow_and_the_live_namespace(self):
+        for source, mid in ((0, 1), (1, 0), (1, 2**32), (2**21, 1)):
+            with self.assertRaises(ValueError):
+                dialogue.archive_id(source, mid)
 
     def test_existing_database_upgrade_preserves_vectors_and_covers_unembedded_rows(self):
         self.add(1, 100, "Я люблю походы")

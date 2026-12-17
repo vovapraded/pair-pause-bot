@@ -354,9 +354,10 @@ class Memory:
         groups = []
         for op, order in (("<", "DESC"), (">", "ASC")):
             rows = self.db.execute(
-                f"""SELECT * FROM searchable_history WHERE (stamp,id){op}(?,?) AND stamp>=? AND stamp<? AND text!=''
+                f"""SELECT * FROM searchable_history WHERE (id >> 32)=? AND (stamp,id){op}(?,?)
+                    AND stamp>=? AND stamp<? AND text!=''
                     ORDER BY stamp {order},id {order} LIMIT ?""",
-                (stamp, mid, start, end, radius),
+                (dialogue.source_id(mid), stamp, mid, start, end, radius),
             )
             groups.append([dict(row) for row in rows])
         return [*reversed(groups[0]), dict(anchor), *groups[1]]
@@ -494,6 +495,7 @@ def ai_rows(messages, zone, *, length=550):
             "actor": m["actor"],
             "time": datetime.fromtimestamp(m["stamp"], zone).isoformat(timespec="minutes"),
             "text": m["text"][:length],
+            **({"archive": source} if (source := dialogue.source_id(m["id"])) else {}),
             **({"speech_kind": m["speech_kind"]} if m.get("speech_kind") else {}),
             **(
                 {"edited_at": datetime.fromtimestamp(m["edited_at"], zone).isoformat(timespec="minutes")}

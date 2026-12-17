@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from pair_pause.dialogue import archive_id
 from pair_pause.history import ALL_TIME, History
 from pair_pause.memory import Memory
 
@@ -382,6 +383,28 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("эпизодов — 0", answer)
         self.assertIn("не доказывает", answer)
         self.assertIn("123456/2", answer)
+
+    async def test_agreement_requires_a_reply_in_the_same_chat(self):
+        self.add(1, "Созвонимся?")
+        self.add(archive_id(1, 1), "Да", 10, actor="B")
+        self.add(3, "До завтра", 1200)
+        question = "Во сколько мы обычно созваниваемся?"
+        self.assertNotIn("Таких эпизодов", await self.history.ask(question, DAY, "A"))
+        self.add(2, "Хорошо", 15, actor="B")
+        self.add(archive_id(1, 2), "Другая тема", 20)
+        answer = await self.history.ask(question, DAY, "A")
+        self.assertIn("Таких эпизодов — 1", answer)
+        self.assertIn("123456/2", answer)
+
+    async def test_forwarded_archive_text_is_not_a_personal_wish(self):
+        forwarded = archive_id(1, 1)
+        self.add(forwarded, "[Переслано] Хочу себе велосипед")
+        self.add(2, "Давно мечтаю о телескопе", 20)
+        self.history.semantic.search = AsyncMock(return_value=[[forwarded]])
+        self.ai.call.return_value = {"points": [{"id": 2, "quote": "мечтаю о телескопе"}], "advice": "Телескоп"}
+        await self.history.ask("Что себе подарить?", DAY, "A")
+        messages = self.ai.call.await_args.args[1]["messages"]
+        self.assertEqual([m["id"] for m in messages], [2])
 
     async def test_old_wishes_do_not_require_proof_of_absence_of_purchase(self):
         self.add(1, "Давно хочу попробовать гончарное дело")
