@@ -1,7 +1,7 @@
 import asyncio
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -13,7 +13,7 @@ from telegram.error import NetworkError
 from pair_pause.analysis import AI
 from pair_pause.bot import PairBot
 from pair_pause.memory import Memory
-from pair_pause.quota import DailyQuotaExceeded, Quota, rejects_daily_quota
+from pair_pause.quota import DailyQuotaExceeded, Quota, QuotaBlocked, rejects_daily_quota
 
 
 def usage(n):
@@ -36,10 +36,12 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
             zone=ZoneInfo("Europe/Moscow"),
             ai_url="https://invalid.test/chat",
             model="model",
+            names=("Май", "Июль"),
             author=lambda uid: "A",
         )
         self.day = date(2026, 12, 3)
         self.clock = patch("pair_pause.quota.utc_day", return_value=self.day).start()
+        patch("pair_pause.analysis.utc_day", self.clock).start()
         self.addCleanup(patch.stopall)
         self.client = AsyncMock()
         self.bot = AsyncMock()
@@ -109,6 +111,85 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
         await new.remaining(tomorrow)
         await new.notify(self.bot)
         self.bot.send_message.assert_awaited_once()
+
+    async def test_estimate_blocks_inference_but_refresh_restores_it(self):
+        pair = PairBot(self.cfg, self.db, AI(self.client, self.cfg))
+        msg = SimpleNamespace(date=datetime.now(self.cfg.zone), reply_text=AsyncMock())
+        self.respond(usage(10001))
+        self.assertEqual(await pair.quota.remaining(self.day), 0)
+        self.client.post.reset_mock()
+        await pair.answer_question(msg, self.bot, "A", None, "Где встречаемся?")
+        self.assertIn("квота", msg.reply_text.await_args.args[0])
+        self.assertEqual(self.db.state("quota_rejected"), 0)
+        await pair.answer_question(msg, self.bot, "A", None, "Кто я?")
+        self.assertIn("Май", msg.reply_text.await_args.args[0])
+        self.client.post.assert_not_awaited()
+
+        for doc in (usage(None), {"errors": [{"message": "offline"}]}):
+            self.respond(doc)
+            self.assertIsNone(await pair.quota.remaining(self.day))
+            self.assertTrue(pair.quota.is_empty(self.day))
+        self.respond(usage(6700))
+        self.assertIn("3 300", await pair.quota.report())
+        self.assertFalse(pair.quota.is_empty(self.day))
+        self.respond({"choices": [{"message": {"content": '{"answer":"Ответ модели"}'}}]})
+        await pair.answer_question(msg, self.bot, "A", None, "Расскажи про космос")
+        self.assertEqual(msg.reply_text.await_args.args[0], "Ответ модели")
+        self.bot.send_message.assert_awaited_once()
+
+    async def test_api_refusal_wins_over_pending_analytics_and_survives_restart(self):
+        pair = PairBot(self.cfg, self.db, AI(self.client, self.cfg))
+        msg = SimpleNamespace(date=datetime.now(self.cfg.zone), reply_text=AsyncMock())
+        req = httpx.Request("POST", "https://test")
+
+        async def respond(url, **kwargs):
+            if url.endswith("/graphql"):
+                await pair.answer_question(msg, self.bot, "A", None, "Расскажи про космос")
+                return httpx.Response(200, json=usage(1100), request=req)
+            return httpx.Response(429, json={"errors": [{"code": 3036}]}, request=req)
+
+        self.client.post.side_effect = respond
+        self.assertEqual(await pair.quota.remaining(self.day), 0)
+        self.assertIn("квота", msg.reply_text.await_args.args[0])
+        reopened = Memory(self.path, self.cfg.chat)
+        self.addCleanup(reopened.db.close)
+        new = PairBot(self.cfg, reopened, AI(self.client, self.cfg))
+        self.assertEqual(await new.quota.remaining(self.day), 0)
+        self.assertIn("отклонил запрос", await new.quota.report())
+        with self.assertRaises(QuotaBlocked):
+            await new.ai.post("https://test", {})
+        self.assertEqual(self.client.post.await_count, 2)
+        self.clock.return_value += timedelta(days=1)
+        self.client.post.side_effect = None
+        self.respond(usage(15))
+        self.assertEqual(await new.quota.remaining(self.clock.return_value), 9985)
+        self.assertFalse(new.quota.is_empty(self.clock.return_value))
+
+    async def test_limit_reached_between_attempts_cancels_retry(self):
+        pair = PairBot(self.cfg, self.db, AI(self.client, self.cfg))
+        self.client.post.return_value = httpx.Response(503, request=httpx.Request("POST", "https://test"))
+
+        async def hit_limit(seconds):
+            self.db.state_set("quota_empty", self.day.toordinal())
+
+        with patch("pair_pause.analysis.asyncio.sleep", side_effect=hit_limit):
+            with self.assertRaises(QuotaBlocked):
+                await pair.ai.post("https://test", {})
+        self.client.post.assert_awaited_once()
+
+    async def test_refusal_across_utc_midnight_does_not_block_the_new_day(self):
+        pair = PairBot(self.cfg, self.db, AI(self.client, self.cfg))
+        msg = SimpleNamespace(date=datetime.now(self.cfg.zone), reply_text=AsyncMock())
+
+        async def delayed(*args, **kwargs):
+            self.clock.return_value += timedelta(days=1)
+            return httpx.Response(429, json={"errors": [{"code": 3036}]},
+                                  request=httpx.Request("POST", "https://test"))
+
+        self.client.post.side_effect = delayed
+        await pair.answer_question(msg, self.bot, "A", None, "Расскажи про космос")
+        self.assertFalse(pair.quota.is_empty(self.clock.return_value))
+        self.bot.send_message.assert_not_awaited()
 
     async def test_immediate_quota_error_vs_temporary_rate_limit(self):
         req = httpx.Request("POST", "https://test")

@@ -14,7 +14,7 @@ from imageio_ffmpeg import get_ffmpeg_exe
 from telegram.error import TelegramError
 
 from .analysis import InvalidAnswer
-from .quota import DailyQuotaExceeded, utc_day
+from .quota import DailyQuotaExceeded, QuotaBlocked, record_quota_error, utc_day
 from .semantic import RESERVE
 
 LOG = logging.getLogger(__name__)
@@ -83,7 +83,7 @@ class SpeechWorker:
             return 0
         if self.day != day or time.monotonic() >= self.refresh:
             left = await self.quota.remaining(day)
-            if left is None:
+            if left is None or left == 0:
                 return 0
             # Analytics can lag behind a fast import. Only a new UTC day refills the budget.
             self.left = min(left, self.left) if self.day == day else left
@@ -126,8 +126,8 @@ class SpeechWorker:
             self.left -= cost
             text = await transcribe(self.ai, audio)
             self.memory.finish_speech(job, text)
-        except DailyQuotaExceeded:
-            self.memory.state_set("quota_empty", utc_day().toordinal())
+        except (DailyQuotaExceeded, QuotaBlocked) as exc:
+            record_quota_error(self.memory, exc)
             return 300
         except (httpx.HTTPError, InvalidAnswer, TelegramError, OSError, ValueError, subprocess.SubprocessError) as exc:
             # Do not log request URLs, media identifiers, server responses or transcripts.

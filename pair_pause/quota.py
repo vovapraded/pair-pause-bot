@@ -23,6 +23,21 @@ def utc_day():
 class DailyQuotaExceeded(httpx.HTTPStatusError):
     """Workers AI explicitly refused inference because the daily allowance ran out."""
 
+    def __init__(self, message, *, request, response, day=None):
+        super().__init__(message, request=request, response=response)
+        self.day = day or utc_day()
+
+
+class QuotaBlocked(Exception):
+    """Local limit reached. No inference request was sent."""
+
+
+def record_quota_error(db, error):
+    # A local block must never turn an analytics estimate into an API rejection.
+    if isinstance(error, DailyQuotaExceeded) and error.day == utc_day():
+        stamp = error.day.toordinal()
+        db.set_states(quota_empty=stamp, quota_rejected=stamp)
+
 
 def rejects_daily_quota(response):
     if response.status_code not in (400, 403, 429):
@@ -51,9 +66,13 @@ class Quota:
     def __init__(self, client, cfg, db):
         self.client, self.cfg, self.db = client, cfg, db
         self.notify_lock = asyncio.Lock()
+        self.refresh_lock = asyncio.Lock()
 
     def is_empty(self, day):
         return self.db.state("quota_empty") == day.toordinal()
+
+    def rejected(self, day):
+        return self.db.state("quota_rejected") == day.toordinal()
 
     def reset_time(self, day):
         midnight = datetime.combine(day + timedelta(days=1), time.min, tzinfo=timezone.utc)
@@ -63,7 +82,12 @@ class Quota:
         )
 
     async def remaining(self, day):
-        if self.is_empty(day):
+        async with self.refresh_lock:
+            return await self._refresh(day)
+
+    async def _refresh(self, day):
+        # Usage estimates can be revised. Only an explicit refusal lasts until midnight UTC.
+        if self.rejected(day):
             return 0
         try:
             response = await self.client.post(
@@ -78,7 +102,7 @@ class Quota:
                 raise ValueError("GraphQL error")
             (account,) = obj["data"]["viewer"]["accounts"]
             rows = account["aiInferenceAdaptiveGroups"]
-            if not isinstance(rows, list):
+            if not isinstance(rows, list) or (not rows and self.is_empty(day)):
                 raise ValueError("Missing daily usage")
             used = rows[0]["sum"]["totalNeurons"] if rows else 0
             if type(used) not in (int, float) or not math.isfinite(used) or used < 0:
@@ -88,15 +112,27 @@ class Quota:
             return None
         if day != utc_day():
             return None
+        # Inference may have been rejected while the analytics request was in flight.
+        if self.rejected(day):
+            return 0
         if used >= DAILY_NEURONS:
-            self.db.state_set("quota_empty", day.toordinal())
-        return 0 if self.is_empty(day) else DAILY_NEURONS - used
+            if not self.is_empty(day):
+                self.db.state_set("quota_empty", day.toordinal())
+            return 0
+        if self.is_empty(day):
+            self.db.state_set("quota_empty", 0)
+        return DAILY_NEURONS - used
 
     async def report(self):
         day = utc_day()
         left = await self.remaining(day)
         if left is None:
             return "Cloudflare временно не вернул статистику. Попробуйте /quota позже."
+        if self.rejected(day):
+            return (
+                "Остаток бесплатной квоты Workers AI — 0 из 10 000 Neurons. "
+                f"Cloudflare отклонил запрос из-за дневного лимита. Обновление в {self.reset_time(day)}."
+            )
         amount = f"{left:,.1f}".replace(",", " ").replace(".", ",")
         percent = f"{100 * left / DAILY_NEURONS:.1f}".replace(".", ",")
         return (
@@ -109,9 +145,14 @@ class Quota:
             day = utc_day()
             if not self.is_empty(day) or self.db.state("quota_notified") == day.toordinal():
                 return
+            status = (
+                "Дневная бесплатная квота Workers AI исчерпана."
+                if self.rejected(day)
+                else "По оценке Cloudflare, дневная бесплатная квота Workers AI исчерпана."
+            )
             text = (
-                f"Дневная бесплатная квота Workers AI исчерпана. Новая квота в {self.reset_time(day)}. "
-                "Переписка продолжает сохраняться. Итоги дня и ответы на вопросы снова будут доступны после обновления квоты."
+                f"{status} Новая квота в {self.reset_time(day)}. "
+                "Переписка сохраняется. Ответы без AI доступны. Статус можно проверить через /quota."
             )
             try:
                 await bot.send_message(chat_id=self.cfg.chat, text=text)

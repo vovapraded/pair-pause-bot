@@ -6,7 +6,7 @@ import re
 import httpx
 
 from .config import mentioned_roles
-from .quota import DailyQuotaExceeded, rejects_daily_quota
+from .quota import DailyQuotaExceeded, QuotaBlocked, rejects_daily_quota, utc_day
 
 SCREEN = """За один проход проверь текущую реплику current. Формат JSON
 {"target":"none","cue":""}. Реши, нужна ли пауза именно из-за current. previous — предшествующие
@@ -107,9 +107,13 @@ def clean(value, maximum):
 class AI:
     def __init__(self, client: httpx.AsyncClient, cfg):
         self.client, self.cfg = client, cfg
+        self.quota = None
 
     async def post(self, url, body, *, patient=True):
         for attempt in range(2):
+            day = utc_day()
+            if self.quota is not None and self.quota.is_empty(day):
+                raise QuotaBlocked
             try:
                 result = await self.client.post(
                     url, headers={"Authorization": "Bearer " + self.cfg.ai_key},
@@ -117,7 +121,7 @@ class AI:
                 )
                 if rejects_daily_quota(result):
                     raise DailyQuotaExceeded(
-                        "Daily neuron allowance exhausted", request=result.request, response=result
+                        "Daily neuron allowance exhausted", request=result.request, response=result, day=day
                     )
                 result.raise_for_status()
                 return result

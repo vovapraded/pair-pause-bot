@@ -9,7 +9,7 @@ import httpx
 import numpy as np
 
 from .analysis import InvalidAnswer
-from .quota import DailyQuotaExceeded, utc_day
+from .quota import DailyQuotaExceeded, QuotaBlocked, record_quota_error, utc_day
 
 LOG = logging.getLogger(__name__)
 DIM = 1024
@@ -111,8 +111,8 @@ class SemanticIndex:
                     checked_until = time.monotonic() + 60
                 await self.index(rows)
                 await asyncio.sleep(0.25)
-            except DailyQuotaExceeded:
-                self.db.state_set("quota_empty", utc_day().toordinal())
+            except (DailyQuotaExceeded, QuotaBlocked) as exc:
+                record_quota_error(self.db, exc)
             except (httpx.HTTPError, InvalidAnswer, sqlite3.Error) as exc:
                 LOG.warning("Embedding backfill paused (%s)", type(exc).__name__)
                 await asyncio.sleep(60)

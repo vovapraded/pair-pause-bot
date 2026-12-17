@@ -31,7 +31,7 @@ from .focus import Focus
 from .history import History
 from .horoscope import Horoscope
 from .memory import Memory, Moderation, ai_rows
-from .quota import DailyQuotaExceeded, Quota, utc_day
+from .quota import DailyQuotaExceeded, Quota, QuotaBlocked, record_quota_error
 from .speech import SpeechWorker, speech_media
 
 LOG = logging.getLogger(__name__)
@@ -122,6 +122,7 @@ class PairBot:
         self.unchanged_drafts = set()
         self.history_slot = asyncio.Lock()
         self.quota = Quota(ai.client, cfg, db)
+        self.ai.quota = self.quota
         self.backoff_until = 0
         self.screen_slots = asyncio.Semaphore(3)
         self.followup_slots = asyncio.Semaphore(2)
@@ -270,8 +271,8 @@ class PairBot:
         try:
             try:
                 translation = await self.ai.translate(text)
-            except DailyQuotaExceeded:
-                self.db.state_set("quota_empty", utc_day().toordinal())
+            except (DailyQuotaExceeded, QuotaBlocked) as exc:
+                record_quota_error(self.db, exc)
                 await msg.reply_text(
                     "Дневная квота AI исчерпана. /quota покажет время обновления.", do_quote=False
                 )
@@ -334,8 +335,8 @@ class PairBot:
                         previous = parent.text
                         reply_id = None
                     answer = await self.history.ask(question, today, actor, reply_id=reply_id, previous=previous)
-            except DailyQuotaExceeded:
-                self.db.state_set("quota_empty", utc_day().toordinal())
+            except (DailyQuotaExceeded, QuotaBlocked) as exc:
+                record_quota_error(self.db, exc)
                 await self.quota.notify(bot)
                 answer = "Дневная квота AI исчерпана. /quota покажет время обновления."
             except (httpx.HTTPError, InvalidAnswer) as exc:
@@ -665,10 +666,9 @@ class PairBot:
                 if not self.db.is_current(latest):
                     return
                 advice = await self.ai.guide(ai_rows(recent, self.cfg.zone), self.db.previous_advice())
-        except DailyQuotaExceeded:
-            self.db.state_set("quota_empty", utc_day().toordinal())
+        except (DailyQuotaExceeded, QuotaBlocked) as exc:
+            record_quota_error(self.db, exc)
             await self.quota.notify(bot)
-            self.backoff_until = now() + 60
             return
         except (httpx.HTTPError, InvalidAnswer) as exc:
             if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:

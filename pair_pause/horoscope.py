@@ -8,7 +8,7 @@ import httpx
 from .analysis import InvalidAnswer
 from .daily import DailySchedule
 from .horoscope_ideas import IDEAS, STYLES
-from .quota import DailyQuotaExceeded, utc_day
+from .quota import DailyQuotaExceeded, QuotaBlocked, record_quota_error, utc_day
 
 LOG = logging.getLogger(__name__)
 
@@ -66,8 +66,8 @@ class Horoscope(DailySchedule):
             return idea
         try:
             forecast = await self.ai.horoscope(day, idea, style)
-        except DailyQuotaExceeded:
-            self.db.state_set("quota_empty", utc_day().toordinal())
+        except (DailyQuotaExceeded, QuotaBlocked) as exc:
+            record_quota_error(self.db, exc)
             return idea
         except (httpx.HTTPError, InvalidAnswer) as exc:
             LOG.warning("Horoscope generation failed (%s)", type(exc).__name__)

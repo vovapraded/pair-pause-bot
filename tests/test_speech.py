@@ -98,6 +98,13 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tuple(self.db.execute("SELECT audio, transcript FROM speech").fetchone()), (None, ""))
         self.assertEqual(self.mem.history_count(*ALL_TIME), 0)
 
+    async def test_revised_zero_does_not_freeze_speech_budget_for_the_day(self):
+        self.quota.remaining.side_effect = [8000, 0, 7500]
+        self.assertEqual(await self.worker.budget(), 5000)
+        self.worker.refresh = 0
+        self.assertEqual(await self.worker.budget(), 0)
+        self.assertEqual(await self.worker.budget(), 4500)
+
     async def test_quota_exceeded_keeps_pending_audio(self):
         with self.db:
             self.mem.queue_speech(1, "A", 1, {**MEDIA, "file_id": None}, audio=AUDIO)
