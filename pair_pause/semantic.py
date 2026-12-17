@@ -4,6 +4,7 @@ import asyncio
 import logging
 import sqlite3
 import time
+from itertools import islice
 
 import httpx
 import numpy as np
@@ -36,7 +37,7 @@ async def embed(ai, texts):
 
 def _rank(rows, vectors, limit):
     best = [[] for _ in vectors]
-    while batch := rows.fetchmany(512):
+    while batch := list(islice(rows, 512)):
         matrix = np.frombuffer(b"".join(r[1] for r in batch), dtype=np.int8)
         matrix = matrix.reshape(-1, DIM).astype(np.float32)
         norms = np.linalg.norm(matrix, axis=1)
@@ -63,11 +64,7 @@ def nearest(path, start, end, queries, limit=48, *, actor=None, context=False):
         )
         results = _rank(rows, vectors, limit)
         if context:
-            rows = db.execute(
-                """SELECT v.id,v.vec FROM dialogue_vectors v JOIN history h ON h.id=v.id
-                   WHERE v.first_stamp>=? AND v.last_stamp<? AND length(v.vec)=?
-                     AND (? IS NULL OR h.actor=?)""", (start, end, DIM, actor, actor)
-            )
+            rows = dialogue.search_vectors(db, start, end, actor)
             results.extend(hits for hits in _rank(rows, vectors, limit) if hits)
         return results
     finally:

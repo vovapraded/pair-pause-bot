@@ -5,8 +5,11 @@ from itertools import groupby
 import numpy as np
 
 DIM = 1024
-WINDOW = 15 * 60
-SELF, PARENT, REPLY, NEAR, SECOND = 10, 9, 7, 4, 2
+SELF, PARENT, REPLY = 20, 18, 14
+NEIGHBOR_WEIGHTS = (8, 4, 3, 2, 1)
+RADIUS = len(NEIGHBOR_WEIGHTS)
+PARENT_DEPTH, REPLY_LIMIT = 3, 5
+INDEX_VERSION = "dialogue_v2"
 
 
 def initialize(db):
@@ -30,23 +33,24 @@ def initialize(db):
             DELETE FROM history_replies WHERE child=old.id OR parent=old.id;
         END;
     """)
-    if not db.execute("SELECT 1 FROM state WHERE k='dialogue_v1'").fetchone():
+    if not db.execute("SELECT 1 FROM state WHERE k=?", (INDEX_VERSION,)).fetchone():
         with db:
             rebuild(db)
-            db.execute("INSERT OR IGNORE INTO state VALUES ('dialogue_v1',1)")
+            db.execute("DELETE FROM state WHERE k='dialogue_v1'")
+            db.execute("INSERT OR IGNORE INTO state VALUES (?,1)", (INDEX_VERSION,))
 
 
 def _windows(turns, anchors=None):
-    """Two preceding and two following turns, ordered by original time even after focus."""
-    for i, (mid, stamp) in enumerate(turns):
+    """Use distance in nonempty messages, ordered by original time even after focus."""
+    for i, (mid, _) in enumerate(turns):
         if anchors is not None and mid not in anchors:
             continue
         yield mid, mid, SELF
-        for offset in (-2, -1, 1, 2):
-            if 0 <= i + offset < len(turns):
-                other, when = turns[i + offset]
-                if abs(stamp - when) <= WINDOW:
-                    yield mid, other, NEAR if abs(offset) == 1 else SECOND
+        for distance, weight in enumerate(NEIGHBOR_WEIGHTS, 1):
+            if i >= distance:
+                yield mid, turns[i - distance][0], weight
+            if i + distance < len(turns):
+                yield mid, turns[i + distance][0], weight
 
 
 def _replies(db, where="", args=()):
@@ -66,10 +70,12 @@ def _insert(db, edges):
     )
 
 
-def _pooled(rows):
+def _pooled(rows, *, min_members=1):
     """Weighted mean of unit vectors, correcting for the separate int8 scale of each source."""
     for anchor, group in groupby(rows, key=lambda r: r[0]):
         window = list(group)
+        if len(window) < min_members:
+            continue
         used = [r for r in window if r[3] is not None and len(r[3]) == DIM]
         if not used:
             continue
@@ -82,6 +88,27 @@ def _pooled(rows):
         if scale:
             vec = np.rint(result * (127 / scale)).astype(np.int8)
             yield anchor, min(stamps), max(stamps), vec.tobytes()
+
+
+def search_vectors(db, start, end, actor):
+    """Clip windows that straddle the requested dates without mixing in outside evidence."""
+    yield from db.execute(
+        """SELECT v.id,v.vec FROM dialogue_vectors v JOIN history h ON h.id=v.id
+           WHERE v.first_stamp>=? AND v.last_stamp<? AND length(v.vec)=?
+             AND (? IS NULL OR h.actor=?)""", (start, end, DIM, actor, actor)
+    )
+    rows = db.execute(
+        """SELECT c.anchor,m.stamp,c.weight,b.vec FROM history h
+           JOIN dialogue_vectors v ON v.id=h.id
+           JOIN dialogue_context c ON c.anchor=h.id
+           JOIN history m ON m.id=c.member LEFT JOIN bge_m3 b ON b.id=m.id
+           WHERE h.stamp>=? AND h.stamp<? AND (? IS NULL OR h.actor=?)
+             AND (v.first_stamp<? OR v.last_stamp>=?) AND m.stamp>=? AND m.stamp<?
+           ORDER BY c.anchor""", (start, end, actor, actor, start, end, start, end)
+    )
+    # A lone centre is already covered by the individual-message ranking.
+    for mid, _, _, vec in _pooled(rows, min_members=2):
+        yield mid, vec
 
 
 def _vectors(db, anchors=None):
@@ -137,18 +164,18 @@ def refresh(db, changed):
         if not row:
             continue
         stamp = row[0]
-        # Two anchors on each side can change; two more turns supply their outer edges.
+        # Affected anchors need another full radius for their outer edges.
         before = db.execute(
             """SELECT id,stamp FROM history WHERE text!='' AND (stamp,id)<(?,?)
-               ORDER BY stamp DESC,id DESC LIMIT 4""", (stamp, mid)
+               ORDER BY stamp DESC,id DESC LIMIT ?""", (stamp, mid, 2 * RADIUS)
         ).fetchall()
         after = db.execute(
             """SELECT id,stamp FROM history WHERE text!='' AND (stamp,id)>=(?,?)
-               ORDER BY stamp,id LIMIT 5""", (stamp, mid)
+               ORDER BY stamp,id LIMIT ?""", (stamp, mid, 2 * RADIUS + 1)
         ).fetchall()
         turns = [*reversed(before), *after]
         following = after[1:] if after and after[0][0] == mid else after
-        affected = {mid, *(r[0] for r in before[:2]), *(r[0] for r in following[:2])}
+        affected = {mid, *(r[0] for r in before[:RADIUS]), *(r[0] for r in following[:RADIUS])}
         dirty.update(affected)
         db.execute("DELETE FROM dialogue_context WHERE member=?", (mid,))
         db.executemany("DELETE FROM dialogue_context WHERE anchor=?", ((i,) for i in affected))
@@ -169,10 +196,10 @@ def record_reply(db, child, parent):
 
 
 def thread(db, mid, start, end):
-    """Return real reply targets (up to two levels) and the most recent direct replies."""
+    """Return real reply targets and the most recent direct replies within the period."""
     parents = []
     current = mid
-    for _ in range(2):
+    for _ in range(PARENT_DEPTH):
         parent = db.execute(
             """SELECT h.* FROM dialogue_context c JOIN searchable_history h ON h.id=c.member
                WHERE c.anchor=? AND c.weight=? AND h.stamp>=? AND h.stamp<? AND h.text!=''""",
@@ -185,7 +212,7 @@ def thread(db, mid, start, end):
     replies = db.execute(
         """SELECT h.* FROM dialogue_context c JOIN searchable_history h ON h.id=c.member
            WHERE c.anchor=? AND c.weight=? AND h.stamp>=? AND h.stamp<? AND h.text!=''
-           ORDER BY h.stamp DESC,h.id DESC LIMIT 2""", (mid, REPLY, start, end)
+           ORDER BY h.stamp DESC,h.id DESC LIMIT ?""", (mid, REPLY, start, end, REPLY_LIMIT)
     ).fetchall()
     return parents, [dict(r) for r in reversed(replies)]
 

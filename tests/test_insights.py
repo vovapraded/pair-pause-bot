@@ -109,7 +109,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("выстав", answer)
         self.assertNotIn("хотела", answer)
 
-    async def test_wish_includes_both_sides_of_its_own_exchange_only(self):
+    async def test_wish_includes_neighbours_across_gaps_without_extra_timestamps(self):
         self.cfg.names = ("Котик", "Солнышко")
         self.add(1, "Люблю море", actor="A")
         self.add(2, "Как насчёт урока живописи?", 5000, "A")
@@ -123,8 +123,10 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         answer = await self.history.ask("Что подарить себе?", DAY, "B")
         message, = self.ai.call.await_args.args[1]["messages"]
         self.assertEqual(message["id"], 3)
-        self.assertEqual(message["before"], [{"actor": "A", "text": "Как насчёт урока живописи?"}])
-        self.assertEqual([m["actor"] for m in message["after"]], ["A", "B"])
+        self.assertEqual(message["before"], [
+            {"actor": "A", "text": "Люблю море"}, {"actor": "A", "text": "Как насчёт урока живописи?"},
+        ])
+        self.assertEqual([m["actor"] for m in message["after"]], ["A", "B", "A"])
         self.assertIn("Точно акварель", message["after"][1]["text"])
         self.assertIn("Набор акварели", answer)
         self.assertNotIn("масло", answer)

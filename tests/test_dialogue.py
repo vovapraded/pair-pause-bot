@@ -51,14 +51,18 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
         self.add(3, 5000, "Дождь", "B")
         self.seed((1, vector(1)))
         with self.db:
-            self.db.execute("DELETE FROM state WHERE k='dialogue_v1'")
+            self.db.execute("UPDATE state SET k='dialogue_v1' WHERE k=?", (dialogue.INDEX_VERSION,))
             self.db.execute("DELETE FROM dialogue_context")
             self.db.execute("DELETE FROM dialogue_vectors")
         other = Memory(self.mem.path, -123)
         other.db.close()
         self.assertEqual(self.db.execute("SELECT vec FROM bge_m3").fetchone()[0], vector(1).tobytes())
         self.assertEqual({a for a, b, w in self.edges() if a == b}, {1, 2, 3})
-        self.assertEqual(set(self.vectors()), {1, 2})
+        self.assertEqual(set(self.vectors()), {1, 2, 3})
+        self.assertTrue(self.mem.state(dialogue.INDEX_VERSION))
+        with patch.object(dialogue, "rebuild") as rebuild:
+            dialogue.initialize(self.db)
+            rebuild.assert_not_called()
         self.assertEqual(self.mem.history_hits(*ALL_TIME, "Дождь"), [3])
 
     def test_incremental_repair_matches_full_rebuild_with_late_and_excluded_messages(self):
@@ -73,11 +77,66 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(v[3] or v[5] for v in vectors.values()))
         self.assertIn((9, 1, dialogue.PARENT), edges)
         self.assertIn((1, 9, dialogue.REPLY), edges)
-        self.assertNotIn((10, 9, dialogue.NEAR), edges)
+        self.assertIn((10, 9, dialogue.NEIGHBOR_WEIGHTS[0]), edges)
         with self.db:
             dialogue.rebuild(self.db)
         self.assertEqual(self.edges(), edges)
         self.assertEqual(self.vectors(), vectors)
+
+    def test_middle_insertion_and_exclusion_repair_all_five_neighbours_on_each_side(self):
+        for mid in range(1, 30):
+            if mid != 15:
+                self.add(mid, mid * 3600, "Тема", parent=2 if mid == 17 else None)
+        self.seed(*[(i, vector(i)) for i in range(1, 30) if i != 15])
+        self.add(15, 15 * 3600, "Дополнение")
+        for exclude in (False, True):
+            if exclude:
+                self.mem.exclude_message(13, "A", 13 * 3600, 40 * 3600)
+            edges, vectors = self.edges(), self.vectors()
+            with self.db:
+                dialogue.rebuild(self.db)
+            self.assertEqual(self.edges(), edges)
+            self.assertEqual(self.vectors(), vectors)
+
+    async def test_five_neighbours_across_days_have_decreasing_weight_and_no_citable_metadata(self):
+        for mid in range(1, 14):
+            self.add(mid, mid * 86400, {2: "Кофемолка", 7: "Да, давно хочу"}.get(mid, str(mid)),
+                     "B" if mid == 7 else "A")
+        self.seed(*[(mid, vector(mid)) for mid in range(1, 14)])
+        self.assertEqual(await self.history.candidates(["кофемолка"], *ALL_TIME, actor="B"), [7])
+        weights = {b: w for a, b, w in self.edges() if a == 7}
+        self.assertEqual(set(weights), set(range(2, 13)))
+        pooled = self.vectors()[7]
+        for distance in range(1, 6):
+            self.assertEqual(weights[7 - distance], weights[7 + distance])
+            self.assertGreater(pooled[7 + distance - 1], pooled[7 + distance])
+        self.assertEqual((pooled[1], pooled[13]), (0, 0))
+        rows = self.mem.history_context(7, *ALL_TIME, radius=0)
+        msg, = self.history.personal_messages(rows, *ALL_TIME, 220)
+        self.assertEqual([r["text"] for r in msg["before"]], ["Кофемолка", "3", "4", "5", "6"])
+        self.assertEqual([r["text"] for r in msg["after"]], ["8", "9", "10", "11", "12"])
+        self.assertTrue(all(set(r) == {"actor", "text"} for r in msg["before"] + msg["after"]))
+        msg, = self.history.personal_messages(rows, 6 * 86400, 9 * 86400, 550)
+        self.assertEqual([r["text"] for r in msg["before"] + msg["after"]], ["6", "8"])
+        clipped = dict(dialogue.search_vectors(self.db, 6 * 86400, 9 * 86400, "B"))
+        self.assertEqual(set(clipped), {7})
+        self.assertEqual(set(np.flatnonzero(np.frombuffer(clipped[7], dtype=np.int8))), {6, 7, 8})
+        self.assertEqual(self.vectors()[7], pooled)
+
+    def test_three_parents_and_last_five_replies_are_unique_and_limited_to_period(self):
+        for mid in range(1, 12):
+            self.add(mid, mid * 86400, str(mid), parent=min(mid - 1, 5) if mid > 1 else None)
+        rows = self.mem.history_context(5, *ALL_TIME, radius=0)
+        msg, = self.history.personal_messages(rows, *ALL_TIME, 220)
+        self.assertEqual([r["text"] for r in msg["reply_chain"]], ["4", "3", "2"])
+        self.assertEqual([r["text"] for r in msg["replies"]], ["7", "8", "9", "10", "11"])
+        self.assertTrue(all(set(r) == {"actor", "text"} for r in msg["reply_chain"] + msg["replies"]))
+        self.assertEqual([r["text"] for r in msg["before"] + msg["after"]], ["1", "6"])
+        bounded, = self.history.personal_messages(rows, 4 * 86400, 9 * 86400, 550)
+        self.assertEqual([r["text"] for r in bounded["reply_chain"]], ["4"])
+        self.assertEqual([r["text"] for r in bounded["replies"]], ["6", "7", "8"])
+        self.assertNotIn("before", bounded)
+        self.assertNotIn("after", bounded)
 
     async def test_reply_found_by_other_speakers_words_but_only_target_can_be_cited(self):
         self.add(1, 2, "Как насчёт астрономии?", "A")
@@ -109,13 +168,16 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
             hits = await index.search(["спорт"], *ALL_TIME, actor="B", context=True)
             embed.assert_awaited_once()
         self.assertEqual(hits, [[3, 2], [2, 3]])
-        self.assertGreater(self.vectors()[2][0], 100)  # Unit normalization before weighting.
+        # Unit normalization gives the parent full weight, even at magnitude 1.
+        # The centre and its next neighbour point along the same axis.
+        expected = round(127 * dialogue.PARENT / (dialogue.SELF + dialogue.NEIGHBOR_WEIGHTS[0]))
+        self.assertEqual(self.vectors()[2][0], expected)
         self.assertEqual(nearest(self.mem.path, 200, 6000, query, actor="B", context=True), [[2]])
         self.mem.add_message(1, "A", 100, "Теперь шахматы", 20000, edited_at=20000)
         self.assertEqual(self.vectors()[2][0], 0)
         with patch("pair_pause.semantic.embed", new_callable=AsyncMock, return_value=vector(2)[None, :]):
             await index.index(index.pending())
-        self.assertGreater(self.vectors()[2][2], 100)
+        self.assertEqual(self.vectors()[2][2], expected)
         self.assertEqual(self.vectors()[2][0], 0)
 
     def test_reply_archive_contains_only_numbers_and_requires_verified_endpoints(self):

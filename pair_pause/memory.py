@@ -341,20 +341,22 @@ class Memory:
             )
         ]
 
-    def history_context(self, mid, start, end, radius=6):
+    def history_context(self, mid, start, end, radius=6, *, window_seconds=WINDOW_SECONDS):
         anchor = self.db.execute(
             "SELECT * FROM searchable_history WHERE id=? AND stamp>=? AND stamp<? AND text!=''", (mid, start, end)
         ).fetchone()
         if not anchor:
             return []
         stamp = anchor["stamp"]
-        bounds = (max(start, stamp - WINDOW_SECONDS), min(end, stamp + WINDOW_SECONDS + 1))
+        if window_seconds is not None:
+            start = max(start, stamp - window_seconds)
+            end = min(end, stamp + window_seconds + 1)
         groups = []
         for op, order in (("<", "DESC"), (">", "ASC")):
             rows = self.db.execute(
                 f"""SELECT * FROM searchable_history WHERE (stamp,id){op}(?,?) AND stamp>=? AND stamp<? AND text!=''
                     ORDER BY stamp {order},id {order} LIMIT ?""",
-                (stamp, mid, *bounds, radius),
+                (stamp, mid, start, end, radius),
             )
             groups.append([dict(row) for row in rows])
         return [*reversed(groups[0]), dict(anchor), *groups[1]]
