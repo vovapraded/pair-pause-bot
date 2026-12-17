@@ -57,6 +57,13 @@ class Memory:
                 id INTEGER PRIMARY KEY, actor TEXT NOT NULL, stamp INTEGER NOT NULL, text TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS translation_drafts (id INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS focus_messages (
+                id INTEGER PRIMARY KEY, card INTEGER NOT NULL, stamp INTEGER NOT NULL, actor TEXT NOT NULL,
+                thread INTEGER NOT NULL, body TEXT NOT NULL, payload TEXT NOT NULL,
+                removed INTEGER DEFAULT 0, headed INTEGER DEFAULT 0, retry_at INTEGER DEFAULT 0,
+                rejected INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS focus_delivered (source INTEGER PRIMARY KEY, visible INTEGER UNIQUE);
+            CREATE TABLE IF NOT EXISTS focus_erased (id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS delivered_advice (
                 id INTEGER PRIMARY KEY, fingerprints TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS delivered_horoscopes (
@@ -211,8 +218,16 @@ class Memory:
     def import_history(self, rows):
         rows = list(rows)
         with self.db:
+            # An old export can still contain the original IDs, even after a queue was cleared.
+            self.db.execute("BEGIN IMMEDIATE")
+            hidden = {r[0] for r in self.db.execute("""
+                SELECT id FROM focus_erased UNION ALL SELECT id FROM focus_messages
+                UNION ALL SELECT source FROM focus_delivered UNION ALL SELECT id FROM translation_drafts
+            """)}
+            rows = [r for r in rows if r["id"] not in hidden]
             for row in rows:
-                dialogue.record_reply(self.db, row["id"], row.get("reply_to"))
+                if row.get("reply_to") not in hidden:
+                    dialogue.record_reply(self.db, row["id"], row.get("reply_to"))
             return self._write_history(rows, importing=True)
 
     @staticmethod
@@ -376,7 +391,7 @@ class Memory:
             if edited_at is None:
                 result = self.db.execute(
                     "INSERT OR IGNORE INTO recent(id,actor,stamp,text) VALUES (?,?,?,?)",
-                    (mid, actor, stamp, body[:1600]),
+                    (mid, actor, stamp, body),
                 )
             else:
                 result = self.db.execute(
@@ -384,7 +399,7 @@ class Memory:
                        ON CONFLICT(id) DO UPDATE SET text=excluded.text, edited_at=excluded.edited_at
                        WHERE recent.actor=excluded.actor AND recent.text!=excluded.text
                          AND COALESCE(recent.edited_at,recent.stamp)<=excluded.edited_at""",
-                    (mid, actor, stamp, body[:1600], edited_at),
+                    (mid, actor, stamp, body, edited_at),
                 )
             self.db.execute(
                 """DELETE FROM recent WHERE id NOT IN

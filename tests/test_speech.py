@@ -158,12 +158,8 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
             manifest(self.root, self.cfg.zone)
 
     def test_import_requires_matching_group_authors_and_focus_header(self):
-        self.db.executescript("""
-            CREATE TABLE focus_delivered (visible INTEGER);
-            INSERT INTO focus_delivered VALUES (52);
-            CREATE TABLE focus_erased (id INTEGER);
-            CREATE TABLE focus_messages (id INTEGER);
-        """)
+        with self.db:
+            self.db.execute("INSERT INTO focus_delivered VALUES (51,52)")
         anchors = []
         for i in range(20):
             self.mem.add_message(i, "AB"[i % 2], 100 + i, "Тест", 150)

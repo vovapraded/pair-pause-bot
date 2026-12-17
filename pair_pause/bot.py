@@ -345,10 +345,11 @@ class PairBot:
                 answer = "Не удалось подготовить ответ по переписке. Попробуй ещё раз чуть позже."
         await msg.reply_text(answer, parse_mode="HTML", disable_web_page_preview=True)
 
-    async def mute_pair(self, bot, chat_type, pause_until):
+    async def mute_plan(self, bot, chat_type):
+        """Return the deadlines to restore if either restriction fails."""
         cfg = self.cfg
         if chat_type != "supergroup":
-            return MuteResult.UNAVAILABLE
+            return {}
         try:
             me, *members = await asyncio.gather(
                 *(bot.get_chat_member(cfg.chat, uid) for uid in (bot.id, *cfg.people))
@@ -358,40 +359,47 @@ class PairBot:
                 member.status != "member" and not is_our_mute(member, previous[uid])
                 for uid, member in zip(cfg.people, members, strict=True)
             ):
-                return MuteResult.UNAVAILABLE
+                return {}
         except TelegramError:
-            return MuteResult.UNAVAILABLE
-        # Renew an existing mute last so a rejected renewal leaves its original expiry in place.
-        original = {
+            return {}
+        return {
             uid: previous[uid] if member.status == "restricted" else 0
             for uid, member in zip(cfg.people, members, strict=True)
         }
+
+    async def mute_pair(self, bot, original, pause_until, latest=None):
+        if not original:
+            return MuteResult.UNAVAILABLE
+        # Renew an existing mute last so a rejected renewal leaves its original expiry in place.
         attempted = []
         try:
-            for uid in sorted(cfg.people, key=original.get):
+            for uid in sorted(original, key=original.get):
                 attempted.append(uid)
                 # Save the intended deadline before the request so release also works after a restart.
                 self.db.state_set(f"mute_{uid}", pause_until)
                 await self.set_mute(bot, uid, pause_until)
+                if latest is not None and not self.db.is_current(latest):
+                    break
+            else:
+                return MuteResult.MUTED
         except TelegramError as exc:
             # A network timeout may follow a successful server-side restriction.
             if isinstance(exc, (BadRequest, Forbidden, RetryAfter)):
                 rejected = attempted.pop()
                 self.db.state_set(f"mute_{rejected}", original[rejected])
-            unresolved = False
-            for uid in attempted:
-                try:
-                    member = await bot.get_chat_member(cfg.chat, uid)
-                    if is_our_mute(member, pause_until):
-                        restored = original[uid] if original[uid] > now() else 0
-                        await self.set_mute(bot, uid, restored)
-                    else:
-                        restored = original[uid] if is_our_mute(member, original[uid]) else 0
-                    self.db.state_set(f"mute_{uid}", restored)
-                except TelegramError:
-                    unresolved = True
-            return MuteResult.UNCERTAIN if unresolved else MuteResult.UNAVAILABLE
-        return MuteResult.MUTED
+        unresolved = False
+        for uid in attempted:
+            try:
+                member = await bot.get_chat_member(self.cfg.chat, uid)
+                if is_our_mute(member, pause_until):
+                    restored = original[uid] if original[uid] > now() else 0
+                    await self.set_mute(bot, uid, restored)
+                else:
+                    restored = original[uid] if is_our_mute(member, original[uid]) else 0
+                self.db.state_set(f"mute_{uid}", restored)
+            except TelegramError:
+                unresolved = True
+        return MuteResult.UNCERTAIN if unresolved else MuteResult.UNAVAILABLE
 
     async def set_mute(self, bot, uid, deadline):
         if deadline and deadline - now() <= 35:
@@ -498,6 +506,16 @@ class PairBot:
             await query.answer("Пауза закончена.")
             await query.edit_message_reply_markup(reply_markup=FEEDBACK)
 
+    def pause_notice(self, state):
+        hard = state == MuteResult.MUTED or any(
+            self.db.state(f"mute_{uid}") > now() for uid in self.cfg.people
+        )
+        button = InlineKeyboardButton(
+            "Снять мут с обоих" if hard else "Завершить паузу", callback_data="pause:release"
+        )
+        keyboard = InlineKeyboardMarkup([*FEEDBACK.inline_keyboard, [button]])
+        return f"⏸ {state.value} на {self.cfg.pause} мин.", keyboard
+
     async def start_pause(self, msg, bot, latest, cue, update_id, allow_mute):
         async with self.pause_lock:
             current = now()
@@ -532,29 +550,39 @@ class PairBot:
                 if not can_speak(member) or not self.db.is_current(latest):
                     return False
                 self.db.state_set(f"mute_{uid}", 0)
-            pause_until = current + self.cfg.pause * 60
-            self.db.set_states(
+            original = {}
+            if allow_mute and self.db.moderation == Moderation.MUTE:
+                original = await self.mute_plan(bot, msg.chat.type)
+            if now() - stamp > 120 or not self.db.is_current(latest):
+                return False
+            # Deliver and bind the release button before either participant loses write access.
+            state = MuteResult.MUTED if original else MuteResult.UNAVAILABLE
+            text, keyboard = self.pause_notice(state)
+            announcement = await msg.reply_text(text, reply_markup=keyboard)
+            if now() - stamp > 120 or not self.db.is_current(latest):
+                await announcement.edit_text("Пауза отменена.")
+                return False
+            pause_until = now() + self.cfg.pause * 60
+            pause = dict(
                 pause_until=pause_until,
-                pause_message=0,
+                pause_message=announcement.message_id,
                 pause_author=msg.from_user.id,
                 pause_is_focus=0,
                 pause_trigger_update=update_id,
                 release_update=0,
             )
-            # A queued check must respect the setting both at receipt and at enforcement.
-            state = MuteResult.UNAVAILABLE
-            if allow_mute and self.db.moderation == Moderation.MUTE:
-                state = await self.mute_pair(bot, msg.chat.type, pause_until)
-            hard = any(self.db.state(f"mute_{uid}") > current for uid in self.cfg.people)
-            button = InlineKeyboardButton(
-                "Снять мут с обоих" if hard else "Завершить паузу", callback_data="pause:release"
-            )
-            keyboard = InlineKeyboardMarkup([*FEEDBACK.inline_keyboard, [button]])
-            announcement = await msg.reply_text(
-                f"⏸ {state.value} на {self.cfg.pause} мин.", reply_markup=keyboard
-            )
+            previous = {key: self.db.state(key) for key in pause}
+            self.db.set_states(**pause)
+            if original:
+                result = await self.mute_pair(bot, original, pause_until, latest)
+                if result == MuteResult.UNAVAILABLE and not self.db.is_current(latest):
+                    self.db.set_states(**previous)
+                    await announcement.edit_text("Пауза отменена.")
+                    return False
+                if result != state:
+                    text, keyboard = self.pause_notice(result)
+                    await announcement.edit_text(text, reply_markup=keyboard)
             self.db.record_pause(announcement.message_id, cue)
-            self.db.state_set("pause_message", announcement.message_id)
             return True
 
     async def message(self, update, context, *, dispatch=False):
@@ -564,6 +592,8 @@ class PairBot:
         msg = update.message or update.edited_message
         edited = update.message is None
         if self.focus.known(msg.message_id):
+            if edited:
+                self.focus.edit_queued(msg, actor)
             return
         if await self.diary.note_reply(msg, edited, actor):
             return
@@ -647,7 +677,7 @@ class PairBot:
                     r for r in recent[:-1] if 0 <= stamp - (r.get("edited_at") or r["stamp"]) <= 180
                 ]
                 cue = await self.ai.screen(
-                    ai_rows([latest], self.cfg.zone)[0],
+                    ai_rows([latest], self.cfg.zone, length=None)[0],
                     ai_rows(previous[-4:], self.cfg.zone),
                     self.db.feedback_examples(latest["text"]),
                     reply_to,

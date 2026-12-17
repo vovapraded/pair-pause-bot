@@ -112,6 +112,43 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(InvalidAnswer):
                 verified_points({"points": [{"id": mid, "text": "Ответ", "quote": quote}]}, {1: "привет"})
 
+    async def test_short_lookup_checks_claim_even_when_quote_matches(self):
+        self.db.import_history([row(1, START, "Место пока не выбрали")])
+        self.ai.call.side_effect = [
+            {"mode": "lookup"},
+            {"points": [{"id": 1, "quote": "Место", "text": "Встречаемся в парке"}]},
+            {"points": []},
+        ]
+        result = await self.history.ask("Какое место выбрали?", DAY, "A")
+        self.assertIn("proposed", self.ai.call.await_args.args[1])
+        self.assertNotIn("парке", result)
+
+    async def test_changed_sources_are_not_repeated_in_answer_or_fallback(self):
+        point = {"points": [{"id": 1, "quote": "Встреча в 15:00", "text": "В 15:00"}]}
+        self.db.import_history([row(1, START, "Встреча в 15:00")])
+        rows = self.db.history_rows(*ALL_TIME)
+
+        def verify(prompt, payload, limit):
+            if "proposed" in payload:
+                self.db.add_message(1, "A", START, "Встреча в 19:00", START + 1, edited_at=START + 1)
+            return point
+
+        self.ai.call.side_effect = verify
+        result = await self.history.report(rows, "Время", DAY, "B", check=True)
+        self.assertNotIn("15:00", result)
+        self.assertIn("изменилась", result)
+
+        def fail(prompt, payload, limit):
+            if "proposed" in payload:
+                self.db.exclude_message(1, "A", START, START + 2)
+                raise InvalidAnswer("invalid")
+            return {"points": [{"id": 1, "quote": "Встреча в 19:00", "text": "В 19:00"}]}
+
+        self.ai.call.side_effect = fail
+        result = await self.history.report(self.db.history_rows(*ALL_TIME), "Время", DAY, "B", check=True)
+        self.assertNotIn("19:00", result)
+        self.assertIn("изменилась", result)
+
     async def test_rare_paraphrase_survives_common_hits_and_keeps_later_confirmation(self):
         rows = [row(i, START + i * 60, "Ещё один билет") for i in range(1, 481)]
         rows[19]["text"] = "Забронировал купе в фирменном."

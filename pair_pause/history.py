@@ -21,6 +21,7 @@ LOG = logging.getLogger(__name__)
 BATCH_CHARS = 20000
 ALL_TIME = (0, 1 << 40)
 NO_ANSWER = "В доступной переписке я не нашла ответа. Попробуй указать тему, событие или дату."
+CHANGED = "Пока я готовила ответ, переписка изменилась. Спроси ещё раз."
 NO_PREFERENCE = "В переписке не нашла прямых слов об этих предпочтениях. Не буду додумывать."
 PREFERENCE = re.compile(
     r"\b(?:нрав(?:ится|ятся|илось|ились|ился|илась)|люб(?:ит|лю|ят|ил[аи]?)|обожа\w+|"
@@ -401,7 +402,9 @@ class History:
         details = {key: params[key] for key in ("reply_to", "previous_answer") if key in params}
         if count <= 80 or (mode == "overview" and all(days) and (days[1] - days[0]).days <= 6):
             rows = self.db.history_rows(start, end)
-            return await self.report(rows, task, today, actor, question, details=details) or NO_ANSWER
+            return await self.report(
+                rows, task, today, actor, question, details=details, check=mode != "overview",
+            ) or NO_ANSWER
         if mode == "overview":
             rows = self.db.history_sample(start, end, count)
             coverage = f"Выборка из разных частей периода: {len(rows)} из {count} сообщений."
@@ -563,6 +566,8 @@ class History:
                         payload["revision"] += " Заполни advice даже без примеров."
                         if gender:
                             payload["revision"] += f" При обращении к читателю используй {gender} род."
+            if not self.sources_current(selected[p["id"]] for p in points):
+                return CHANGED
             lines, links = [], []
             for p in points[:3]:
                 row = selected[p["id"]]
@@ -600,7 +605,7 @@ class History:
             if mode == "relationship":
                 lines = ["Не удалось проверить выводы по этим примерам."]
             else:
-                lines = [source_quotes(self.cfg, matched or rows)]
+                return self.current_quotes(matched or rows)
         return "\n\n".join(lines) or NO_ANSWER
 
     def gift_fallback(self, reader, rows):
@@ -739,6 +744,15 @@ class History:
             found.update((r["id"], r) for r in parents + replies)
         return sorted(found.values(), key=lambda r: (r["stamp"], r["id"]))
 
+    def sources_current(self, rows):
+        return all(self.db.db.execute(
+            "SELECT 1 FROM history WHERE id=? AND actor=? AND stamp=? AND text=? AND text!=''",
+            (r["id"], r["actor"], r["stamp"], r["text"]),
+        ).fetchone() for r in rows)
+
+    def current_quotes(self, rows):
+        return source_quotes(self.cfg, rows) if self.sources_current(rows[:3]) else CHANGED
+
     async def report(self, rows, task, today, actor, question=None, *, details=None, check=False):
         messages = ai_rows(rows, self.cfg.zone, length=BATCH_CHARS - 256)
         dialogue.mark_replies(self.db.db, messages)
@@ -772,6 +786,8 @@ class History:
             parts = list(batches([{**p, "time": times[p["id"]]} for p in points]))
             field = "preliminary_points"
         if check and points:
+            if not self.sources_current(originals[p["id"]] for p in points):
+                return CHANGED
             # Use original turns for verification, even when the answer went through a merge.
             if single_batch:
                 context = messages
@@ -796,7 +812,9 @@ class History:
             except DailyQuotaExceeded:
                 raise
             except (httpx.HTTPError, InvalidAnswer):
-                return source_quotes(self.cfg, [originals[p["id"]] for p in points])
+                return self.current_quotes([originals[p["id"]] for p in points])
+        if not self.sources_current(originals[p["id"]] for p in points):
+            return CHANGED
         lines = []
         for point in points:
             mid = point["id"]

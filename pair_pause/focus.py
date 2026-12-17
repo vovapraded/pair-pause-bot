@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import sqlite3
 from datetime import datetime
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, ReplyParameters
@@ -62,13 +63,6 @@ class Focus:
             CREATE TABLE IF NOT EXISTS focus_taps (
                 token TEXT PRIMARY KEY, card INTEGER NOT NULL, stamp INTEGER NOT NULL, actor TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS focus_taps_card ON focus_taps(card);
-            CREATE TABLE IF NOT EXISTS focus_messages (
-                id INTEGER PRIMARY KEY, card INTEGER NOT NULL, stamp INTEGER NOT NULL, actor TEXT NOT NULL,
-                thread INTEGER NOT NULL, body TEXT NOT NULL, payload TEXT NOT NULL,
-                removed INTEGER DEFAULT 0, headed INTEGER DEFAULT 0, retry_at INTEGER DEFAULT 0,
-                rejected INTEGER DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS focus_delivered (source INTEGER PRIMARY KEY, visible INTEGER UNIQUE);
-            CREATE TABLE IF NOT EXISTS focus_erased (id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS focus_replies (
                 source INTEGER PRIMARY KEY, parent INTEGER NOT NULL, quote TEXT, position INTEGER,
                 entities TEXT NOT NULL);
@@ -237,6 +231,17 @@ class Focus:
                UNION ALL SELECT 1 FROM focus_erased WHERE id=?1""", (mid,)
         ).fetchone() is not None
 
+    def edit_queued(self, msg, actor):
+        # An edit may arrive during a deletion retry or just after the delete was confirmed.
+        data = payload(msg, speech=self.cfg.speech_recognition)
+        if data is not None:
+            with self.db:
+                self.db.execute(
+                    """UPDATE focus_messages SET body=?,payload=? WHERE id=? AND actor=?
+                       AND (removed=0 OR card IN (SELECT id FROM focus_cards WHERE closed=0))""",
+                    (msg.text or msg.caption or "", data, msg.message_id, actor),
+                )
+
     def restored(self, mid):
         return self.db.execute("SELECT 1 FROM focus_delivered WHERE visible=?", (mid,)).fetchone() is not None
 
@@ -367,6 +372,17 @@ class Focus:
                 else:
                     raise
 
+    async def persist_delivery(self, write, *args):
+        # Telegram has already accepted the message. Retry only the local write.
+        while True:
+            try:
+                with self.db:
+                    write(*args)
+                return
+            except sqlite3.OperationalError as exc:
+                LOG.warning("Focus delivery persistence delayed (%s)", type(exc).__name__)
+                await asyncio.sleep(5)
+
     async def send(self, bot, row):
         data = json.loads(row["payload"])
         kind = data.get("kind")
@@ -396,8 +412,9 @@ class Focus:
             else:
                 sent = await bot.send_message(**target, **header, disable_web_page_preview=True)
             header_id = sent.message_id
-            with self.db:
-                self.db.execute("UPDATE focus_messages SET headed=? WHERE id=?", (header_id, row["id"]))
+            await self.persist_delivery(
+                self.db.execute, "UPDATE focus_messages SET headed=? WHERE id=?", (header_id, row["id"])
+            )
         if not kind:
             sent = await self.send_reply(
                 bot, bot.send_message, row["id"], **target, text=body, entities=entities,
@@ -473,7 +490,7 @@ class Focus:
                 LOG.warning("Focus delivery delayed (%s)", type(exc).__name__)
                 self.defer(row["id"], exc)
                 break
-            self.memory.finish_focus_message(row["id"], visible, shift)
+            await self.persist_delivery(self.memory.finish_focus_message, row["id"], visible, shift)
 
     async def run(self, bot):
         while True:
@@ -486,7 +503,7 @@ class Focus:
                         SELECT retry_at FROM focus_messages WHERE retry_at>0
                     )""").fetchone()[0]
                 delay = max(1, due - self.now()) if due else None
-            except TelegramError as exc:
+            except (TelegramError, sqlite3.OperationalError) as exc:
                 LOG.warning("Focus update delayed (%s)", type(exc).__name__)
                 delay = retry_delay(exc)
             try:

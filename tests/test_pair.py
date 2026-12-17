@@ -1,12 +1,13 @@
 import asyncio
 import json
+import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, patch
+from unittest.mock import DEFAULT, AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -175,9 +176,64 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
         self.bot.restrict_chat_member.side_effect = restrict
         self.bot.get_chat_member.side_effect = member
-        result = await self.app.mute_pair(self.bot, "supergroup", STAMP + 300)
+        plan = await self.app.mute_plan(self.bot, "supergroup")
+        result = await self.app.mute_pair(self.bot, plan, STAMP + 300)
         self.assertIs(result, MuteResult.UNAVAILABLE)
         self.assertTrue(self.bot.restrict_chat_member.await_args.args[2].can_send_messages)
+
+    async def test_mute_requires_a_confirmed_release_button(self):
+        self.ai.screen.return_value = "Выпад"
+        for mid, error in enumerate((RetryAfter(1), TimedOut(), BadRequest("deleted")), 1):
+            update = self.update(mid, 20, "Выпад")
+            update.message.reply_text.side_effect = error
+            with self.assertRaises(type(error)):
+                await self.app.message(update, self.ctx)
+            self.bot.restrict_chat_member.assert_not_awaited()
+            self.assertEqual(self.mem.state("pause_until"), 0)
+
+    async def test_rejected_mute_updates_the_delivered_card(self):
+        self.bot.restrict_chat_member.side_effect = BadRequest("cannot restrict")
+        self.ai.screen.return_value = "Выпад"
+        self.ai.guide.return_value = None
+        update = self.update(1, 20, "Выпад")
+        await self.app.message(update, self.ctx)
+        edit = update.message.reply_text.return_value.edit_text.await_args
+        self.assertIn("добровольную", edit.args[0])
+        self.assertEqual(edit.kwargs["reply_markup"].inline_keyboard[-1][0].text, "Завершить паузу")
+
+    async def test_edit_during_permission_check_or_first_mute_cancels_pause(self):
+        self.ai.screen.return_value = "Выпад"
+
+        def member(chat, uid):
+            self.mem.add_message(1, "A", STAMP, "Спасибо", STAMP, edited_at=STAMP)
+            return self.members[uid]
+
+        self.bot.get_chat_member.side_effect = member
+        first = self.update(1, 20, "Выпад")
+        await self.app.message(first, self.ctx)
+        self.bot.restrict_chat_member.assert_not_awaited()
+        first.message.reply_text.assert_not_awaited()
+
+        def restrict(*args, **kwargs):
+            self.assertEqual(self.mem.state("pause_message"), 1002)
+            self.mem.exclude_message(2, "A", STAMP, STAMP)
+            return self.restrict(*args, **kwargs)
+
+        self.bot.get_chat_member.side_effect = lambda chat, uid: self.members[uid]
+        self.bot.restrict_chat_member.side_effect = restrict
+        await self.app.message(self.update(2, 20, "Выпад"), self.ctx)
+        self.assertEqual([c.args[1] for c in self.bot.restrict_chat_member.await_args_list], [20, 20])
+        self.assertEqual(self.members[20].status, "member")
+        self.assertEqual(self.mem.state("pause_message"), 0)
+
+    async def test_moderation_sees_long_message_and_edit_after_1600_characters(self):
+        prefix = "A" * 4000
+        await self.app.message(self.update(1, 20, prefix + "Привет"), self.ctx)
+        self.assertEqual(self.ai.screen.await_args.args[0]["text"], prefix + "Привет")
+        msg = self.update(1, 20, prefix + "Выпад").message
+        msg.edit_date = msg.date
+        await self.app.message(NS(message=None, edited_message=msg, update_id=2), self.ctx)
+        self.assertEqual(self.ai.screen.await_args.args[0]["text"], msg.text)
 
     async def test_no_other_chat_or_member_and_no_replay(self):
         for who, chat in ((40, self.cfg.chat), (20, -1234)):
@@ -1012,6 +1068,64 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Вернётся позже", self.bot.send_message.await_args.kwargs["text"])
         self.assertEqual([r["id"] for r in self.mem.history_rows(0, STAMP + 1)], [2, 5000])
 
+    async def test_focus_retry_preserves_edited_media_and_caption_across_restart(self):
+        await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        old = self.update(2, 20, None)
+        old.message.photo, old.message.caption = [NS(file_id="old")], "Старое"
+        old.message.delete.side_effect = TimedOut()
+        await self.app.message(old, self.ctx)
+        msg = self.update(2, 20, None).message
+        msg.photo, msg.caption, msg.edit_date = [NS(file_id="new")], "Новое", msg.date
+        await self.app.message(NS(message=None, edited_message=msg, update_id=3), self.ctx)
+        self.bot.send_photo.return_value = NS(message_id=5000)
+        with patch("pair_pause.bot.now", return_value=STAMP + 60):
+            await self.restart().focus.tick(self.bot)
+        sent = self.bot.send_photo.await_args.kwargs
+        self.assertEqual(sent["photo"], "new")
+        self.assertTrue(sent["caption"].endswith("Новое"))
+        self.assertEqual(self.mem.history_rows(0, STAMP + 1)[0]["text"], "Новое")
+
+    async def test_focus_retries_locked_database_without_resending(self):
+        await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        await self.app.message(self.update(2, 20, "На потом"), self.ctx)
+        self.bot.send_message.return_value = NS(message_id=5000)
+        with (
+            patch("pair_pause.bot.now", return_value=STAMP + 60),
+            patch.object(self.mem, "finish_focus_message", wraps=self.mem.finish_focus_message,
+                         side_effect=[sqlite3.OperationalError("database is locked"), DEFAULT]),
+            patch("pair_pause.focus.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await self.app.focus.tick(self.bot)
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.mem.history_hits(0, STAMP + 1, "потом"), [5000])
+
+    async def test_focus_worker_retries_a_locked_tick(self):
+        failures = [sqlite3.OperationalError("database is locked"), asyncio.CancelledError()]
+        with (
+            patch.object(self.app.focus, "tick", side_effect=failures) as tick,
+            patch("pair_pause.focus.retry_delay", return_value=0),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.app.focus.run(self.bot)
+        self.assertEqual(tick.await_count, 2)
+
+    async def test_import_ignores_erased_queued_and_restored_focus_sources(self):
+        await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        await self.app.message(self.update(2, 20, "Стереть"), self.ctx)
+        await self.app.message(self.update(3, 30, "Оставить"), self.ctx)
+        await self.clear_focus(20, 4)
+        await self.clear_focus(20, 5)
+        rows = [dict(id=i, actor=actor, stamp=STAMP, text="Архив", edited_at=None, reply_to=1)
+                for i, actor in [(2, "A"), (3, "B")]]
+        self.assertEqual(self.mem.import_history(rows), 0)
+        self.assertFalse(self.app.history.semantic.pending())
+        self.bot.send_message.return_value = NS(message_id=5000)
+        with patch("pair_pause.bot.now", return_value=STAMP + 60):
+            await self.app.focus.tick(self.bot)
+        self.assertEqual(self.mem.import_history(rows), 0)
+        self.assertFalse(self.mem.db.execute("SELECT 1 FROM history_replies").fetchone())
+        self.assertEqual([r["id"] for r in self.app.history.semantic.pending()], [5000])
+
     async def test_focus_retry_resumes_from_first_unsent_message_and_preserves_format(self):
         await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
         photo = self.update(2, 20, None)
@@ -1103,7 +1217,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_partial_focus_exit_can_be_retried_without_restarting_moderation(self):
         # A previous release stored Telegram restrictions without a delivery queue.
         self.mem.set_states(pause_message=1001, pause_is_focus=1, pause_until=STAMP + 7200)
-        await self.app.mute_pair(self.bot, "supergroup", STAMP + 7200)
+        plan = await self.app.mute_plan(self.bot, "supergroup")
+        await self.app.mute_pair(self.bot, plan, STAMP + 7200)
         self.bot.restrict_chat_member.side_effect = [True, BadRequest("failed")]
         click = self.release_button(20, 2, 1001)
         await self.app.release(click, self.ctx)
@@ -1320,7 +1435,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_summary_and_questions_reach_only_the_pair_without_triggering_pauses(self):
         await self.app.message(self.update(1, 20, "Встречаемся у театра."), self.ctx)
         point = {"points": [{"id": 1, "text": "Встреча у театра.", "quote": "у театра"}]}
-        self.ai.call.side_effect = [point, {"start": None, "end": None, "queries": ["театр"]}, point]
+        self.ai.call.side_effect = [point, {"start": None, "end": None, "queries": ["театр"]}, point, point]
         summary = self.update(2, 30, "/summary@test_pair_bot")
         await self.app.command(summary, self.ctx)
         self.assertIn("Итоги за", summary.message.reply_text.await_args.args[0])
@@ -1334,7 +1449,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await self.app.message(foreign, self.ctx)
             await self.app.command(self.update(4, uid, "/summary", chat), self.ctx)
             foreign.message.reply_text.assert_not_awaited()
-        self.assertEqual(self.ai.call.await_count, 3)
+        self.assertEqual(self.ai.call.await_count, 4)
         self.assertEqual(self.ai.screen.await_count, 1)
         self.assertEqual(self.mem.history_count(0, STAMP + 1), 1)
         self.assertFalse(self.cfg.path.with_name("memory.md").exists())
