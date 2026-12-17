@@ -14,6 +14,9 @@ PATTERNS = {
 CUES = {kind: re.compile(r"\b(?:" + pattern + r")\b", re.I) for kind, pattern in PATTERNS.items()}
 STRONG = re.compile(r"давно|мечт|вишлист|очень хочу|хотел[аи]? бы|обожаю|увлекаюсь|хобби", re.I)
 NEGATIVE = re.compile(r"\b(?:не|перестал[аи]?)\s+(?:очень\s+)?(?:хочу|люблю|мечтаю|хотел[аи]? бы)\b", re.I)
+PERSONAL_WISH = re.compile(
+    r"\b(?:мечтаю|моя мечта|(?:давно|очень) хочу|хочу (?:себе|купить|попробовать)|мне бы хотелось)\b", re.I,
+)
 
 
 def signals(rows):
@@ -84,3 +87,17 @@ def topic_keys(text):
         w[:5] for w in re.findall(r"[а-яёa-z]{5,}", text.casefold())
         if w[:5] not in {"очень", "давно", "хотел", "тебе", "себе", "только", "сегод", "тепер", "вообщ"}
     }
+
+
+def gift_wishes(rows):
+    """Scan one person's chronological messages for short, explicit wishes."""
+    changed = set()
+    for row in reversed(rows):
+        text = row["text"]
+        if CUES["change"].search(text) or CUES["dislike"].search(text) or NEGATIVE.search(text):
+            changed.update(topic_keys(text))
+            continue
+        if len(text) > 340 or "?" in text or re.search(r"\b(?:тебе|тебя|ему|ей|вам|подарить)\b", text, re.I):
+            continue
+        if PERSONAL_WISH.search(text) and not changed.intersection(topic_keys(text)):
+            yield row

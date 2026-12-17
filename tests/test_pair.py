@@ -1328,16 +1328,16 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.mem.history_count(0, STAMP + 1), 1)
         self.assertFalse(self.cfg.path.with_name("memory.md").exists())
 
-    async def test_self_gift_uses_telegram_sender_even_when_planner_picks_partner(self):
+    async def test_self_gift_uses_telegram_sender_without_a_planning_request(self):
         self.mem.add_message(1, "A", STAMP, "Обожаю театр", STAMP)
         self.mem.add_message(2, "B", STAMP, "Давно хочу телескоп", STAMP)
-        self.ai.call.side_effect = [
-            {"mode": "recommend", "target": "A", "queries": ["театр", "телескоп"]},
-            {"points": [{"id": 2, "quote": "хочу телескоп", "text": "Второй советовал тебе телескоп."}],
-             "advice": [{"idea": "Телескоп", "why": "Можно рассмотреть кратеры Луны."}]},
-        ]
+        self.ai.call.return_value = {
+            "points": [{"id": 2, "quote": "хочу телескоп", "text": "Второй советовал тебе телескоп."}],
+            "advice": [{"idea": "Телескоп", "why": "Можно рассмотреть кратеры Луны."}],
+        }
         question = self.update(3, 30, "@test_pair_bot что подарить себе на нг")
         await self.app.message(question, self.ctx)
+        self.ai.call.assert_awaited_once()
         payload = self.ai.call.await_args.args[1]
         self.assertEqual((payload["asked_by"], payload["target"], payload["reader"]), ("B", "B", "Второй"))
         self.assertEqual([m["id"] for m in payload["messages"]], [2])
@@ -1347,6 +1347,27 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("«Давно хочу телескоп»", answer)
         self.assertNotIn("советовал тебе", answer)
         self.assertEqual(self.mem.history_count(0, STAMP + 1), 2)
+
+    async def test_self_gift_handles_cloud_errors_without_exposing_http_details(self):
+        self.mem.add_message(1, "A", STAMP, "Мечтаю о поездке", STAMP)
+        self.mem.add_message(2, "B", STAMP, "Давно хочу телескоп", STAMP)
+        req = httpx.Request("POST", "https://test.local/private")
+        self.ai.call.side_effect = httpx.HTTPStatusError(
+            "secret detail", request=req, response=httpx.Response(503, request=req)
+        )
+        question = self.update(3, 30, "@test_pair_bot что подарить себе на нг")
+        with self.assertLogs("pair_pause", level="WARNING") as logs:
+            await self.app.message(question, self.ctx)
+        answer = question.message.reply_text.await_args.args[0]
+        self.assertIn("Второй", answer)
+        self.assertIn("«Давно хочу телескоп»", answer)
+        self.assertNotIn("поездке", answer)
+        self.assertNotIn("Попробуй ещё раз", answer)
+        self.assertIn("stage=recommend", " ".join(logs.output))
+        self.assertIn("status=503", " ".join(logs.output))
+        for value in ("secret detail", "test.local", "телескоп", "подарить"):
+            self.assertNotIn(value, " ".join(logs.output))
+        self.bot.send_message.assert_not_awaited()
 
     async def test_history_quota_error_notifies_and_preserves_messages(self):
         await self.app.message(self.update(1, 20, "Сообщение"), self.ctx)

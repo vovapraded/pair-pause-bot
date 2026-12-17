@@ -177,6 +177,26 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
                 await pair.ai.post("https://test", {})
         self.client.post.assert_awaited_once()
 
+    async def test_self_gift_distinguishes_temporary_errors_from_daily_refusal(self):
+        pair = PairBot(self.cfg, self.db, AI(self.client, self.cfg))
+        msg = SimpleNamespace(date=datetime.now(self.cfg.zone), reply_text=AsyncMock())
+        self.db.add_message(1, "B", 100, "Хочу себе телескоп", 100)
+        req = httpx.Request("POST", "https://test")
+        self.client.post.side_effect = [
+            httpx.Response(502, request=req),
+            httpx.Response(502, request=req),
+            httpx.Response(429, json={"errors": [{"code": 3036}]}, request=req),
+        ]
+        with patch("pair_pause.analysis.asyncio.sleep", new_callable=AsyncMock):
+            await pair.answer_question(msg, self.bot, "B", None, "что подарить себе на нг")
+        self.assertIn("Хочу себе телескоп", msg.reply_text.await_args.args[0])
+        self.assertFalse(pair.quota.is_empty(self.day))
+        self.assertEqual(self.client.post.await_count, 2)
+        await pair.answer_question(msg, self.bot, "B", None, "что подарить себе на нг")
+        self.assertIn("квота", msg.reply_text.await_args.args[0])
+        self.assertTrue(pair.quota.rejected(self.day))
+        self.assertEqual(self.client.post.await_count, 3)
+
     async def test_refusal_across_utc_midnight_does_not_block_the_new_day(self):
         pair = PairBot(self.cfg, self.db, AI(self.client, self.cfg))
         msg = SimpleNamespace(date=datetime.now(self.cfg.zone), reply_text=AsyncMock())

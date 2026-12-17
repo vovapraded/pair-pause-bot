@@ -61,6 +61,16 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
         await self.index.index(rows)
         self.assertEqual(self.db.db.execute("SELECT count(*) FROM bge_m3").fetchone()[0], 0)
 
+    async def test_search_http_failure_logs_status_without_question_or_credentials(self):
+        self.client.post.return_value = response({"result": {"data": [vector(0), vector(1)]}})
+        await self.index.index(self.index.pending())
+        self.client.post.return_value = response({"error": "private details"}, 400)
+        with self.assertLogs("pair_pause.semantic", level="WARNING") as logs:
+            self.assertEqual(await self.index.search(["секрет"], 0, 21), [])
+        self.assertIn("stage=search status=400", logs.output[0])
+        for value in ("private details", "секрет", "account", "token"):
+            self.assertNotIn(value, logs.output[0])
+
     async def test_bad_batch_is_not_saved_and_opt_out_makes_no_request(self):
         self.client.post.return_value = response({"result": {"data": [[0]]}})
         with self.assertRaises(InvalidAnswer):

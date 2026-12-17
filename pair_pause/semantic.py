@@ -76,7 +76,8 @@ class SemanticIndex:
         except DailyQuotaExceeded:
             raise
         except (httpx.HTTPError, InvalidAnswer, asyncio.TimeoutError, sqlite3.Error) as exc:
-            LOG.warning("Vector search unavailable (%s)", type(exc).__name__)
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else "-"
+            LOG.warning("Vector search unavailable (%s) stage=search status=%s", type(exc).__name__, status)
             return []
 
     def pending(self):

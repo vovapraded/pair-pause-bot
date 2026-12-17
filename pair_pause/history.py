@@ -1,6 +1,7 @@
 """On-demand summaries and answers grounded in messages from the configured group."""
 
 import html
+import logging
 import re
 from collections import Counter
 from datetime import date, datetime, time, timedelta
@@ -11,10 +12,11 @@ from .analysis import InvalidAnswer, clean
 from .config import participant_references
 from .insights import activity, call_report, link, relationship_context
 from .memory import ai_rows, search_tokens
-from .profiles import memories
+from .profiles import gift_wishes, memories
 from .quota import DailyQuotaExceeded
 from .semantic import SemanticIndex
 
+LOG = logging.getLogger(__name__)
 BATCH_CHARS = 20000
 ALL_TIME = (0, 1 << 40)
 NO_ANSWER = "В доступной переписке я не нашла ответа. Попробуй указать тему, событие или дату."
@@ -26,6 +28,10 @@ PREFERENCE = re.compile(
     r"заводит|приятно|по душе|терпеть не может|ненавид\w+)\b", re.I,
 )
 REQUEST = re.compile(r"\b(?:посоветуй|порекомендуй|придумай|подбери|подарить|предложи)\b", re.I)
+SELF_GIFT = re.compile(
+    r"(?:а\s+)?что\s+(?:мне\s+)?(?:себе\s+подарить|подарить\s+себе)\b"
+    r"(?:\s+на\s+(?:н\.?\s?г|новый\s+год|день\s+рождения|др))?", re.I,
+)
 FOR_SELF = re.compile(
     r"\b(?:(?:подарить|купить|выбрать|подарок)\s+себе|себе\s+(?:подарить|купить|выбрать|подарок)|"
     r"для\s+(?:себя|меня)|порадовать\s+себя)\b", re.I,
@@ -126,6 +132,8 @@ def query_variants(plan):
 def direct_mode(question):
     """Unambiguous, period-free questions need no planning request."""
     q = " ".join(question.casefold().strip(" ?!.").split())
+    if SELF_GIFT.fullmatch(q):
+        return "recommend"
     if re.fullmatch(
         r"(?:во сколько|когда|в какое время|как часто) (?:мы )?(?:обычно |чаще всего )?"
         r"(?:мы )?(?:созваниваемся|созванивались|звоним друг другу)(?: обычно| чаще всего)?", q
@@ -150,7 +158,7 @@ def route(plan, question, references):
             return "lookup"
         if re.search(r"\b(?:почему|причин\w*)\b", question, re.I):
             return "relationship"
-    if re.match(r"^(?:а\s+)?что\s+(?:мне\s+)?(?:себе\s+подарить|подарить\s+себе)\b", question, re.I):
+    if SELF_GIFT.match(question):
         return "recommend"
     if references:
         advice_requested = REQUEST.search(question)
@@ -312,14 +320,22 @@ class History:
         references = participant_references(self.cfg, question)
         if references:
             params["references"] = references
-        direct = None if anchor or previous or references else direct_mode(question)
+        direct = None if references else direct_mode(question)
+        if (anchor or previous) and direct != "recommend":
+            direct = None
         humor = HUMOR.match(question)
         if humor:
             direct = "chat"
         if (not direct and not previous and not self.db.history_count(*ALL_TIME)
                 and re.search(r"(?i)\b(?:решили|договорились|переписк\w*|обсуждали|писали)\b", question)):
             return "В истории пока нет сообщений. Я начну с ваших следующих реплик в группе."
-        plan = {"mode": direct} if direct else await self.ai.call(PLAN, params, 480)
+        try:
+            plan = {"mode": direct} if direct else await self.ai.call(PLAN, params, 480)
+        except DailyQuotaExceeded:
+            raise
+        except httpx.HTTPStatusError as exc:
+            LOG.warning("History request failed stage=plan status=%d", exc.response.status_code)
+            raise
         mode = direct or route(plan, question, references)
         if mode == "preferences" and references:
             plan = {**plan, "target": next(iter(references)) if len(references) == 1 else None}
@@ -516,7 +532,11 @@ class History:
                 lines.insert(0, f"<b>{title}</b>\n" + advice)
         except DailyQuotaExceeded:
             raise
-        except (InvalidAnswer, httpx.HTTPError):
+        except (InvalidAnswer, httpx.HTTPError) as exc:
+            if isinstance(exc, httpx.HTTPStatusError):
+                LOG.warning("History request failed stage=%s status=%d", mode, exc.response.status_code)
+            if for_reader and SELF_GIFT.match(payload["question"]):
+                return self.gift_fallback(payload["reader"], rows)
             if not rows:
                 raise
             matched = [selected[mid] for mid in ids if mid in selected]
@@ -525,6 +545,26 @@ class History:
             else:
                 lines = [source_quotes(self.cfg, matched or rows)]
         return "\n\n".join(lines) or NO_ANSWER
+
+    def gift_fallback(self, reader, rows):
+        """Use only the reader's unchanged words when the model is unavailable."""
+        quotes = []
+        for row in gift_wishes(rows):
+            excerpt = self.personal_excerpt(row, " ".join(row["text"].split()))
+            if excerpt:
+                when = datetime.fromtimestamp(row["stamp"], self.cfg.zone)
+                quotes.append(f"«{html.escape(excerpt)}» · {source_link(self.cfg, row, when)}")
+            if len(quotes) == 3:
+                break
+        name = html.escape(reader)
+        if quotes:
+            return (f"<b>{name}, вот твои слова о желаниях</b>\n"
+                    "Не удалось проверить, что ещё актуально.\n\n" + "\n\n".join(quotes))
+        return (
+            f"<b>{name}, две идеи без привязки к переписке</b>\n"
+            "1. Билет на вечернюю экскурсию по городу с гидом.\n"
+            "2. Карманный фотопринтер для любимых снимков с телефона."
+        )
 
     def personal_excerpt(self, message, quote, *, limit=None):
         # An edit or exclusion can arrive while the model is choosing evidence.

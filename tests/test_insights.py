@@ -63,13 +63,13 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.add(4, "Тебе советую разговорный клуб.", 30)
         self.history.semantic.search = AsyncMock(return_value=[[1]])
         for question, mode in (
-            ("Что себе подарить на Новый год?", "chat"),
-            ("Что мне подарить себе?", "preferences"),
+            ("Что себе подарить на Новый год до 5000 рублей?", "chat"),
+            ("Что мне подарить себе из техники?", "preferences"),
             ("Подбери подарок для себя", "recommend"),
         ):
             with self.subTest(question=question):
                 self.ai.call.side_effect = [
-                    {"mode": mode, "target": None},
+                    {"mode": mode, "target": "B"},
                     {"points": [{"quote": "Обожаю театр", "id": 1}], "advice": "Билет"},
                 ]
                 answer = await self.history.ask(question, DAY, "A", reply_id=2)
@@ -83,20 +83,41 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
     async def test_self_gift_fallback_excludes_suggestions_to_the_partner(self):
         self.add(1, "Хочу подарить тебе лыжи")
         self.add(2, "Давно мечтаю о велосипеде", 20)
-        self.ai.call.side_effect = [{"mode": "recommend"}, httpx.ReadTimeout("timeout")]
-        answer = await self.history.ask("Что подарить себе?", DAY, "A")
+        self.ai.call.side_effect = httpx.ReadTimeout("timeout")
+        answer = await self.history.ask("Что подарить себе?", DAY, "A", reply_id=1)
+        self.ai.call.assert_awaited_once()
         self.assertIn("велосипеде", answer)
         self.assertNotIn("лыжи", answer)
 
     async def test_self_gift_without_own_history_does_not_borrow_partners_wishes(self):
         self.add(1, "Мечтаю о поездке в горы.", actor="B")
-        self.ai.call.side_effect = [
-            {"mode": "recommend", "target": "B"},
-            {"points": [], "advice": "Настольная игра"},
-        ]
+        self.ai.call.return_value = {"points": [], "advice": "Настольная игра"}
         result = await self.history.ask("Что подарить себе?", DAY, "A")
         self.assertEqual(self.ai.call.await_args.args[1]["messages"], [])
         self.assertIn("Общая идея", result)
+
+    async def test_unavailable_model_keeps_general_ideas_separate_from_invalid_wishes(self):
+        self.add(1, "Давно хочу велосипед")
+        self.add(2, "Уже купил велосипед", 10)
+        self.add(3, "Не хочу ролики", 20)
+        self.add(4, "Мечтаю о поездке", 30, "B")
+        self.ai.call.side_effect = httpx.ConnectError("unavailable")
+        for question in ("Что себе подарить на Новый год?", "Что мне подарить себе на НГ?"):
+            result = await self.history.ask(question, DAY, "A")
+            self.assertIn("без привязки к переписке", result)
+            for fragment in ("велосипед", "ролики", "поездке"):
+                self.assertNotIn(fragment, result)
+
+    async def test_explicit_search_period_still_uses_planner(self):
+        self.add(1, "Давно мечтаю о велосипеде")
+        self.add(2, "Хочу телескоп", 86400)
+        self.ai.call.side_effect = [
+            {"mode": "recommend", "start": "2026-12-02", "target": "B"},
+            {"points": [{"id": 2, "quote": "Хочу телескоп"}], "advice": "Телескоп"},
+        ]
+        await self.history.ask("Что подарить себе по сообщениям со 2 декабря?", DAY, "A")
+        self.assertEqual(self.ai.call.await_count, 2)
+        self.assertEqual([m["id"] for m in self.ai.call.await_args.args[1]["messages"]], [2])
 
     async def test_reflexive_pronoun_does_not_override_partner_or_joint_gift(self):
         self.add(1, "Обожаю театр.")
