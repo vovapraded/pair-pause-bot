@@ -32,10 +32,9 @@ def timestamp(value, zone):
     raise ValueError("Неизвестный формат времени экспорта.")
 
 
-def manifest(root, zone):
-    """HTML lacks numeric sender IDs. Assign opaque aliases and send matching anchors only."""
-    root = root.resolve()
-    aliases, anchors, notes, paths, headers = {}, [], [], {}, {}
+def message_blocks(root, zone):
+    """Yield anonymous sender aliases, timestamps and local HTML for one export."""
+    aliases = {}
     pages = [p for p in root.glob("messages*.html") if re.fullmatch(r"messages\d*\.html", p.name)]
     for page in sorted(pages, key=lambda p: (len(p.name), p.name)):
         if page.is_symlink():
@@ -53,21 +52,29 @@ def manifest(root, zone):
                 sender = aliases.setdefault(name[1].strip(), len(aliases)) if name else None
             if sender is None:
                 raise ValueError("Нет автора сообщения.")
-            anchors.append((mid, sender, stamp))
-            # The bot sends a separate header immediately before a restored video note.
-            body = re.search(r'<div class="text">(.*?)</div>', block, re.S)
-            label = HEADER.fullmatch(html.unescape(body[1]).strip().split("<br>")[0]) if body else None
-            if label:
-                headers[mid] = (sender, label[1], hashlib.sha256(label[2].encode()).hexdigest())
-            link = re.search(r'href="((voice_messages|round_video_messages)/[^"]+)"', block)
-            if not link:
-                continue
-            path = (root / unquote(html.unescape(link[1]))).resolve()
-            if path.parent != root / link[2] or not path.is_file() or mid in paths:
-                raise ValueError("Недоступный файл или повторяющийся ID.")
-            paths[mid] = path
-            header = headers.get(mid if link[2] == "voice_messages" else mid - 1)
-            notes.append((mid, sender, stamp, FOLDERS[link[2]], header))
+            yield mid, sender, stamp, block
+
+
+def manifest(root, zone):
+    """HTML lacks numeric sender IDs. Assign opaque aliases and send matching anchors only."""
+    root = root.resolve()
+    anchors, notes, paths, headers = [], [], {}, {}
+    for mid, sender, stamp, block in message_blocks(root, zone):
+        anchors.append((mid, sender, stamp))
+        # The bot sends a separate header immediately before a restored video note.
+        body = re.search(r'<div class="text">(.*?)</div>', block, re.S)
+        label = HEADER.fullmatch(html.unescape(body[1]).strip().split("<br>")[0]) if body else None
+        if label:
+            headers[mid] = (sender, label[1], hashlib.sha256(label[2].encode()).hexdigest())
+        link = re.search(r'href="((voice_messages|round_video_messages)/[^"]+)"', block)
+        if not link:
+            continue
+        path = (root / unquote(html.unescape(link[1]))).resolve()
+        if path.parent != root / link[2] or not path.is_file() or mid in paths:
+            raise ValueError("Недоступный файл или повторяющийся ID.")
+        paths[mid] = path
+        header = headers.get(mid if link[2] == "voice_messages" else mid - 1)
+        notes.append((mid, sender, stamp, FOLDERS[link[2]], header))
     files = {f for folder in FOLDERS for f in (root / folder).glob("*")
              if f.suffix.lower() in {".ogg", ".opus", ".mp4", ".m4a", ".mp3"}}
     if not notes or set(paths.values()) != files:
@@ -92,17 +99,10 @@ def restored(header, sender, stamp, cfg):
     raise ValueError("Не удалось подтвердить автора и время фокуса.")
 
 
-def resolve(db, cfg, data):
-    if db.execute("SELECT group_id FROM instance").fetchone()[0] != cfg.chat:
-        raise ValueError("Другая группа.")
-    history = {mid: (actor, stamp) for mid, actor, stamp in db.execute("SELECT id,actor,stamp FROM history")}
-    focus = {r[0] for r in db.execute("SELECT visible FROM focus_delivered")}
-    excluded = {r[0] for r in db.execute(
-        "SELECT id FROM translation_drafts UNION SELECT id FROM focus_erased UNION SELECT id FROM focus_messages"
-    )}
+def match_authors(anchors, history, focus):
     votes = defaultdict(Counter)
     matches = set()
-    for mid, sender, stamp in data["anchors"]:
+    for mid, sender, stamp in anchors:
         if mid in history and mid not in focus and mid not in matches:
             actor, original = history[mid]
             if stamp == original:
@@ -112,6 +112,18 @@ def resolve(db, cfg, data):
     mapping = {s: next(iter(c)) for s, c in votes.items() if len(c) == 1 and sum(c.values()) >= 10}
     if sorted(mapping.values()) != ["A", "B"]:
         raise ValueError("Не удалось однозначно сверить обоих авторов с историей группы.")
+    return mapping, matches
+
+
+def resolve(db, cfg, data):
+    if db.execute("SELECT group_id FROM instance").fetchone()[0] != cfg.chat:
+        raise ValueError("Другая группа.")
+    history = {mid: (actor, stamp) for mid, actor, stamp in db.execute("SELECT id,actor,stamp FROM history")}
+    focus = {r[0] for r in db.execute("SELECT visible FROM focus_delivered")}
+    excluded = {r[0] for r in db.execute(
+        "SELECT id FROM translation_drafts UNION SELECT id FROM focus_erased UNION SELECT id FROM focus_messages"
+    )}
+    mapping, matches = match_authors(data["anchors"], history, focus)
     rows = {}
     for mid, sender, stamp, kind, header in data["notes"]:
         if mid in excluded or mid in rows or kind not in FOLDERS.values():

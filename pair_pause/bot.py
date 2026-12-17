@@ -24,6 +24,7 @@ from telegram.ext import (
     filters,
 )
 
+from . import dialogue
 from .analysis import AI, InvalidAnswer, advice_key
 from .config import Config
 from .diary import Diary
@@ -589,10 +590,15 @@ class PairBot:
         if not edited and not directed and await self.focus.capture(msg, actor, topic_id(msg)):
             return
         excluded = directed or (body or "").startswith("/")
+        parent = getattr(msg, "reply_to_message", None)
+        parent_id = None
+        if getattr(parent, "chat_id", None) == self.cfg.chat:
+            parent_id = getattr(parent, "message_id", None)
         media = speech_media(msg) if self.cfg.speech_recognition and not excluded else None
         if media:
             with self.db.db:
-                self.db.queue_speech(msg.message_id, actor, stamp, media, edited_at=changed)
+                if self.db.queue_speech(msg.message_id, actor, stamp, media, edited_at=changed) and not body:
+                    dialogue.record_reply(self.db.db, msg.message_id, parent_id)
         if excluded or not body:
             if edited:
                 self.db.exclude_message(msg.message_id, actor, stamp, changed, keep_speech=bool(media))
@@ -603,7 +609,9 @@ class PairBot:
                 else:
                     await job
             return
-        if not self.db.add_message(msg.message_id, actor, stamp, body, now(), edited_at=changed):
+        if not self.db.add_message(
+            msg.message_id, actor, stamp, body, now(), edited_at=changed, reply_to=parent_id,
+        ):
             return
         recent = self.db.window()
         latest = next((r for r in recent if r["id"] == msg.message_id), None)
@@ -611,7 +619,6 @@ class PairBot:
             return
         recent = [r for r in recent if r["id"] != msg.message_id] + [latest]
         reply_to = None
-        parent = getattr(msg, "reply_to_message", None)
         if parent and getattr(parent, "from_user", None) and parent.chat_id == self.cfg.chat:
             author = self.cfg.author(parent.from_user.id)
             if author and not parent.from_user.is_bot:

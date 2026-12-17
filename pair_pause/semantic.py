@@ -8,11 +8,12 @@ import time
 import httpx
 import numpy as np
 
+from . import dialogue
 from .analysis import InvalidAnswer
+from .dialogue import DIM
 from .quota import DailyQuotaExceeded, QuotaBlocked, record_quota_error, utc_day
 
 LOG = logging.getLogger(__name__)
-DIM = 1024
 BATCH = 96
 RESERVE = 3000
 
@@ -33,30 +34,44 @@ async def embed(ai, texts):
         raise InvalidAnswer("invalid embedding batch") from exc
 
 
-def nearest(path, start, end, queries, limit=48, *, actor=None):
+def _rank(rows, vectors, limit):
+    best = [[] for _ in vectors]
+    while batch := rows.fetchmany(512):
+        matrix = np.frombuffer(b"".join(r[1] for r in batch), dtype=np.int8)
+        matrix = matrix.reshape(-1, DIM).astype(np.float32)
+        norms = np.linalg.norm(matrix, axis=1)
+        scores = np.einsum("ij,kj->ki", matrix, vectors) / np.maximum(norms, 1)
+        for ranking, similarities in zip(best, scores, strict=True):
+            top = np.argsort(similarities)[-limit:]
+            ranking.extend((float(similarities[i]), batch[i][0]) for i in top)
+            ranking.sort(reverse=True)
+            del ranking[limit:]
+    return [[mid for _, mid in ranking] for ranking in best]
+
+
+def nearest(path, start, end, queries, limit=48, *, actor=None, context=False):
     vectors = queries.astype(np.float32)
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
-    best = [[] for _ in vectors]
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
+        # Use the same query embedding and database snapshot for both rankings.
+        db.execute("BEGIN")
         rows = db.execute(
             """SELECT v.id,v.vec FROM bge_m3 v JOIN history h ON h.id=v.id
                WHERE h.stamp>=? AND h.stamp<? AND length(v.vec)=?
                  AND (? IS NULL OR h.actor=?)""", (start, end, DIM, actor, actor)
         )
-        while batch := rows.fetchmany(512):
-            matrix = np.frombuffer(b"".join(r[1] for r in batch), dtype=np.int8)
-            matrix = matrix.reshape(-1, DIM).astype(np.float32)
-            norms = np.linalg.norm(matrix, axis=1)
-            scores = np.einsum("ij,kj->ki", matrix, vectors) / np.maximum(norms, 1)
-            for ranking, similarities in zip(best, scores, strict=True):
-                top = np.argsort(similarities)[-limit:]
-                ranking.extend((float(similarities[i]), batch[i][0]) for i in top)
-                ranking.sort(reverse=True)
-                del ranking[limit:]
+        results = _rank(rows, vectors, limit)
+        if context:
+            rows = db.execute(
+                """SELECT v.id,v.vec FROM dialogue_vectors v JOIN history h ON h.id=v.id
+                   WHERE v.first_stamp>=? AND v.last_stamp<? AND length(v.vec)=?
+                     AND (? IS NULL OR h.actor=?)""", (start, end, DIM, actor, actor)
+            )
+            results.extend(hits for hits in _rank(rows, vectors, limit) if hits)
+        return results
     finally:
         db.close()
-    return [[mid for _, mid in ranking] for ranking in best]
 
 
 class SemanticIndex:
@@ -64,7 +79,7 @@ class SemanticIndex:
         self.db, self.ai = db, ai
         self.enabled = getattr(cfg, "semantic_search", False)
 
-    async def search(self, queries, start, end, *, actor=None):
+    async def search(self, queries, start, end, *, actor=None, context=False):
         if not self.enabled or not self.db.db.execute("SELECT 1 FROM bge_m3 LIMIT 1").fetchone():
             return []
         try:
@@ -72,7 +87,7 @@ class SemanticIndex:
             if not texts:
                 return []
             vectors = await asyncio.wait_for(embed(self.ai, texts), timeout=12)
-            return await asyncio.to_thread(nearest, self.db.path, start, end, vectors, actor=actor)
+            return await asyncio.to_thread(nearest, self.db.path, start, end, vectors, actor=actor, context=context)
         except DailyQuotaExceeded:
             raise
         except (httpx.HTTPError, InvalidAnswer, asyncio.TimeoutError, sqlite3.Error) as exc:
@@ -95,6 +110,7 @@ class SemanticIndex:
                    SELECT id,? FROM history WHERE id=? AND text=? AND text!=''""",
                 ((v.tobytes(), r["id"], r["text"]) for r, v in zip(rows, vectors, strict=True)),
             )
+            dialogue.refresh_embeddings(self.db.db, [r["id"] for r in rows])
 
     async def run(self, quota):
         checked_until = 0

@@ -682,6 +682,17 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.send_voice.await_args.kwargs["reply_parameters"].message_id, 2002)
         self.assertEqual(self.mem.db.execute("SELECT COUNT(*) FROM focus_replies").fetchone()[0], 0)
         self.assertEqual([r["text"] for r in self.mem.history_rows(0, STAMP + 1)], ["🍎 Чай с мёдом", "Давай"])
+        self.assertIn((2002, 2001), [tuple(r) for r in self.mem.db.execute("SELECT * FROM history_replies")])
+
+    async def test_only_local_replies_to_history_are_linked_even_with_moderation_off(self):
+        self.mem.set_moderation(Moderation.OFF)
+        first = self.update(1, 20, "Примерим коньки?")
+        await self.app.message(first, self.ctx)
+        for mid, parent in ((2, first), (3, self.update(1, 20, "Другая группа", -321))):
+            update = self.update(mid, 30, "Хочу")
+            update.message.reply_to_message = parent.message
+            await self.app.message(update, self.ctx)
+        self.assertEqual(dict(self.mem.db.execute("SELECT * FROM history_replies")), {2: 1})
 
     async def test_focus_quote_or_target_gone_still_delivers_and_ignores_outside_chat(self):
         await self.app.command(self.update(10, 20, "/focus 1 минуту"), self.ctx)
@@ -1490,10 +1501,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 for i, u in [(10, 20), (11, 40), (12, 30)]
             ],
         }
+        export["messages"][-1]["reply_to_message_id"] = 10
         rows = read_export(export, self.cfg)
         self.assertEqual([r["id"] for r in rows], [10, 12])
         self.assertEqual(self.mem.import_history(rows), 2)
         self.assertEqual(self.mem.import_history(rows), 0)
+        self.assertEqual(dict(self.mem.db.execute("SELECT * FROM history_replies")), {12: 10})
         self.assertEqual(self.mem.window(), [])
         self.assertEqual(self.mem.history_count(0, STAMP + 1), 2)
         with self.assertRaises(ValueError):

@@ -8,6 +8,7 @@ from datetime import date, datetime, time, timedelta
 
 import httpx
 
+from . import dialogue
 from .analysis import InvalidAnswer, clean
 from .config import participant_gender, participant_references
 from .insights import activity, call_report, link, relationship_context
@@ -61,6 +62,7 @@ JSON {"ids":[123]} с id фрагментов, без совпадений — {
 
 FACTS = """Выполни task. Ответь кратко по-русски, используй имена из names. Источники — messages или
 preliminary_points. Учитывай reply_to, автора, исправления и возможные ошибки расшифровки speech_kind.
+reply_to_id связывает ответ с конкретным сообщением, даже если между ними обсуждали другую тему.
 Для одного факта дай только актуальный ответ. Отличай предложение от решения. Не считай события по выборке.
 В пересказе спора опиши только этот эпизод, позиции обоих и итог, если известен. Не смешивай разные споры.
 JSON {"points":[{"text":"мысль","id":123,"quote":"дословная выдержка"}]}. До 5 пунктов без повторов.
@@ -68,6 +70,8 @@ JSON {"points":[{"text":"мысль","id":123,"quote":"дословная выд
 
 PERSONAL_CONTEXT = """Проверь, кто о ком говорит. before и after — соседние реплики обоих, только для понимания
 конкретного разговора. Цитируй только text самого сообщения по его id. Не объединяй разные эпизоды.
+reply_chain — на что ответил автор, начиная с ближайшей реплики. replies — прямые ответы ему.
+Эти связи важнее соседства по времени. Используй их только для понимания смысла, не цитируй.
 Вопрос собеседнику даже без «?», пересказ, совет или идея для двоих не доказывают желание автора.
 Если неясно, о чём речь или кто этого хочет, пропусти пример. Учитывай поздние отказы и покупки.
 """
@@ -500,13 +504,20 @@ class History:
         messages = ai_rows(rows, self.cfg.zone, length=length)
         for message, row in zip(messages, rows, strict=True):
             stamp = row["stamp"]
+            parents, replies = dialogue.thread(self.db.db, row["id"], start, end)
+            for key, turns in (("reply_chain", parents), ("replies", replies)):
+                if turns:
+                    message[key] = [{"actor": r["actor"], "text": r["text"][:180]} for r in turns]
+            linked = {r["id"] for r in parents + replies}
             nearby = self.db.history_context(
-                row["id"], max(start, stamp - 900), min(end, stamp + 901), radius=2,
+                row["id"], max(start, stamp - dialogue.WINDOW), min(end, stamp + dialogue.WINDOW + 1), radius=2,
             )
             side = "before"
             for other in nearby:
                 if other["id"] == row["id"]:
                     side = "after"
+                    continue
+                if other["id"] in linked:
                     continue
                 message.setdefault(side, []).append({"actor": other["actor"], "text": other["text"][:140]})
         return messages
@@ -525,6 +536,7 @@ class History:
         payload["partner"] = payload["names"]["B" if actor == "A" else "A"]
         if mode != "recommend":
             payload["messages"] = ai_rows(rows, self.cfg.zone, length=550 if mode == "advice" else 220)
+            dialogue.mark_replies(self.db.db, payload["messages"])
         selected = {r["id"]: r for r in rows}
         sources = {m["id"]: " ".join(m["text"].casefold().split()) for m in payload["messages"]}
         gender = participant_gender(payload["reader"])
@@ -664,17 +676,18 @@ class History:
         scores = Counter()
         seen_queries = set()
         first_hits = []
+        rankings = []
         for query in queries:
             key = frozenset(search_tokens(query))
             if not key or key in seen_queries:
                 continue
             seen_queries.add(key)
             hits = self.db.history_hits(start, end, query, actor=actor)
-            if hits:
-                first_hits.append(hits[0])
-            for rank, mid in enumerate(hits, 1):
-                scores[mid] += 1 / (60 + rank)
-        for hits in await self.semantic.search(queries, start, end, actor=actor):
+            both = self.db.history_hits(start, end, query) if actor else hits
+            rankings.append(hits)
+            rankings.append(dialogue.rank_context(self.db.db, both, start, end, actor))
+        rankings.extend(await self.semantic.search(queries, start, end, actor=actor, context=True))
+        for hits in rankings:
             if hits:
                 first_hits.append(hits[0])
             for rank, mid in enumerate(hits, 1):
@@ -716,13 +729,19 @@ class History:
                 raise
             except (InvalidAnswer, httpx.HTTPError):
                 pass  # Keep the fused ranking if the optional reranker is down.
-        found = {r["id"]: r for mid in selected[:8] for r in passages[mid]}
+        centres = selected[:8]
+        found = {r["id"]: r for mid in centres for r in passages[mid]}
         if reply_id:
             found.update((r["id"], r) for r in self.db.history_context(reply_id, start, end))
+            centres.append(reply_id)
+        for mid in set(centres) & found.keys():
+            parents, replies = dialogue.thread(self.db.db, mid, start, end)
+            found.update((r["id"], r) for r in parents + replies)
         return sorted(found.values(), key=lambda r: (r["stamp"], r["id"]))
 
     async def report(self, rows, task, today, actor, question=None, *, details=None, check=False):
         messages = ai_rows(rows, self.cfg.zone, length=BATCH_CHARS - 256)
+        dialogue.mark_replies(self.db.db, messages)
         payload = {
             "task": task,
             "today": today.isoformat(),

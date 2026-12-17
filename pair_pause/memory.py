@@ -5,6 +5,7 @@ from datetime import datetime
 from enum import IntEnum
 from pathlib import Path
 
+from . import dialogue
 from .profiles import index_signals
 
 WINDOW_SECONDS = 45 * 60
@@ -128,6 +129,7 @@ class Memory:
             with self.db:
                 index_signals(self.db, self.db.execute("SELECT id,text FROM history WHERE text!=''"))
                 self.db.execute("INSERT OR REPLACE INTO state VALUES ('personal_cues_v1',1)")
+        dialogue.initialize(self.db)
 
     def state(self, name, default=0):
         row = self.db.execute("SELECT v FROM state WHERE k=?", (name,)).fetchone()
@@ -203,10 +205,14 @@ class Memory:
         ).rowcount
         if changed:
             index_signals(self.db, rows)
+            dialogue.refresh(self.db, {row["id"] for row in rows})
         return changed
 
     def import_history(self, rows):
+        rows = list(rows)
         with self.db:
+            for row in rows:
+                dialogue.record_reply(self.db, row["id"], row.get("reply_to"))
             return self._write_history(rows, importing=True)
 
     @staticmethod
@@ -248,6 +254,7 @@ class Memory:
                 text = self.with_speech(row["text"], transcript)
                 self.db.execute("UPDATE history SET text=? WHERE id=?", (text, job["id"]))
                 index_signals(self.db, [{"id": job["id"], "text": text}])
+                dialogue.refresh(self.db, {job["id"]})
 
     def finish_focus_message(self, source, visible, shift=0):
         """Publish the original words under the visible Telegram ID, outside moderation."""
@@ -256,6 +263,9 @@ class Memory:
                 "SELECT actor,stamp,body,card,payload FROM focus_messages WHERE id=?", (source,)
             ).fetchone()
             media = json.loads(row["payload"]).get("speech")
+            reply = self.db.execute("SELECT parent FROM focus_replies WHERE source=?", (source,)).fetchone()
+            if reply and (media or row["body"]):
+                dialogue.record_reply(self.db, visible, reply[0])
             if media:
                 self.queue_speech(visible, row["actor"], row["stamp"], media)
             if row["body"]:
@@ -349,8 +359,9 @@ class Memory:
             (start, end),
         ))
 
-    def add_message(self, mid, actor, stamp, body, now, *, edited_at=None):
+    def add_message(self, mid, actor, stamp, body, now, *, edited_at=None, reply_to=None):
         with self.db:
+            dialogue.record_reply(self.db, mid, reply_to)
             self._write_history([dict(id=mid, actor=actor, stamp=stamp, text=body, edited_at=edited_at)])
         self.prune(now)
         if (edited_at or stamp) < now - WINDOW_SECONDS:

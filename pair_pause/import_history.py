@@ -43,6 +43,9 @@ def read_export(data, cfg):
                 continue
             body = ""
         result[mid] = {"id": mid, "actor": actor, "stamp": ts, "text": body, "edited_at": edited}
+        parent = row.get("reply_to_message_id")
+        if body and type(parent) is int and 0 < parent < mid and not row.get("reply_to_peer_id"):
+            result[mid]["reply_to"] = parent
     return sorted(result.values(), key=lambda m: m["id"])
 
 
