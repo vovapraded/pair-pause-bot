@@ -158,6 +158,28 @@ class ParticipantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((payload["asked_by"], payload["target"]), ("B", "A"))
         self.assertEqual([row["actor"] for row in payload["messages"]], ["A"])
 
+    async def test_gender_instructions_follow_labels_and_the_actual_reader(self):
+        client = AsyncMock()
+        client.post.return_value = httpx.Response(
+            200, json={"choices": [{"message": {"content": '{"answer":"Привет"}'}}]},
+            request=httpx.Request("POST", "https://test.local"),
+        )
+        for names, reader in (
+            (("Солнышко", "Котик"), "B"), (("Котик", "🌞 Солнышко"), "A"), (self.cfg.names, None),
+        ):
+            cfg = replace(self.cfg, names=names)
+            history = History(cfg, self.db, AI(client, cfg))
+            await history.ask("Расскажи про космос", date.today(), reader or "A")
+            sent = client.post.await_args.kwargs["json"]["messages"]
+            system = sent[0]["content"]
+            if reader:
+                self.assertIn(f"{reader} (Котик) — мужской род", system)
+                self.assertIn("Солнышко) — женский род", system)
+                self.assertIn("ты хотел", system)
+            else:
+                self.assertNotIn("мужской род", system)
+                self.assertNotIn("женский род", system)
+
     async def test_model_sees_only_aliases_already_mentioned_and_no_ids(self):
         client = AsyncMock()
         client.post.return_value = httpx.Response(

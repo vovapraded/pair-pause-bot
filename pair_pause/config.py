@@ -23,6 +23,12 @@ def mentioned_roles(cfg, text):
     return {role: nick for role, nick in zip("AB", handles, strict=True) if nick.casefold() in mentions}
 
 
+def participant_gender(name):
+    """Follow the configured nickname, even if the roles swap or a label includes emoji."""
+    label = re.sub(r"^\W+|\W+$", "", name.casefold())
+    return {"котик": "мужской", "солнышко": "женский"}.get(label)
+
+
 def participant_references(cfg, text):
     """Resolve whole words and handles, always relative to the configured roles."""
     forms = {

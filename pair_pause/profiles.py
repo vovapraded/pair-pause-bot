@@ -17,6 +17,44 @@ NEGATIVE = re.compile(r"\b(?:не|перестал[аи]?)\s+(?:очень\s+)?(
 PERSONAL_WISH = re.compile(
     r"\b(?:мечтаю|моя мечта|(?:давно|очень) хочу|хочу (?:себе|купить|попробовать)|мне бы хотелось)\b", re.I,
 )
+FOR_PARTNER = re.compile(
+    r"\b(?:(?:подарить|подарю|советую|рекомендую)\s+тебе|"
+    r"тебе\s+(?:подарить|подарю|советую|рекомендую|подойд[её]т|стоит попробовать)|"
+    r"(?:ты|он|она|вы|они)\s+(?:бы\s+)?(?:не\s+)?(?:хотел[аи]?|хочешь|любишь|мечтал[аи]?)|"
+    r"(?:не\s+)?хотел[аи]?\s+(?:бы\s+)?(?:ты|ли)|тебе\s+(?:бы\s+)?хотелось)\b", re.I,
+)
+PERSONAL_INTEREST = re.compile(
+    r"\b(?:хочу|мечтаю|люблю|обожаю|увлекаюсь|занимаюсь|интересуюсь|предпочитаю|собираюсь|давно ищу|"
+    r"хотела? бы|хотелось бы|я (?:бы |б )?(?:очень |давно )?(?:хотела?|мечтала?|фанат\w*|любитель\w*)|"
+    r"мне (?:очень |так |давно )?(?:бы|нуж\w*|хочется|нрав\w*|интерес\w*)|"
+    r"(?:мой|моя|мо[её]|мои) (?:мечта|любим\w*|хобби|вишлист\w*))\b", re.I,
+)
+
+
+def personal_statement(text, gender):
+    """Reject likely questions to someone else even without a question mark."""
+    if "?" in text or "？" in text or FOR_PARTNER.search(text):
+        return False
+    if gender:
+        other = "хотела" if gender == "мужской" else "хотел"
+        if re.search(rf"\b{other}\b", text, re.I):
+            return False
+    return True
+
+
+def is_update(text):
+    return bool(CUES["change"].search(text) or CUES["dislike"].search(text) or NEGATIVE.search(text))
+
+
+def personal_interests(rows):
+    """Keep later changes available to the model, separate from positive evidence."""
+    interests, updates = [], []
+    for row in rows:
+        if is_update(row["text"]):
+            updates.append(row)
+        elif PERSONAL_INTEREST.search(row["text"]):
+            interests.append(row)
+    return interests, updates
 
 
 def signals(rows):
@@ -47,7 +85,7 @@ def spread(rows, limit):
     return [rows[i * (len(rows) - 1) // (limit - 1)] for i in range(limit)]
 
 
-def memories(db, start, end, target, *, plans=False):
+def memories(db, start, end, target, *, plans=False, genders=None):
     """Balance people and kinds, retaining earlier wishes alongside later updates."""
     groups = defaultdict(list)
     for row in db.execute(
@@ -55,6 +93,9 @@ def memories(db, start, end, target, *, plans=False):
            WHERE h.stamp>=? AND h.stamp<? ORDER BY h.stamp DESC,h.id DESC""", (start, end)
     ):
         if target in ("A", "B") and row["actor"] != target:
+            continue
+        # Older indexes also mark questions to the partner as strong wishes.
+        if genders is not None and not personal_statement(row["text"], genders[row["actor"]]):
             continue
         groups[row["actor"], row["kind"]].append(dict(row))
     selected = {}
@@ -94,7 +135,7 @@ def gift_wishes(rows):
     changed = set()
     for row in reversed(rows):
         text = row["text"]
-        if CUES["change"].search(text) or CUES["dislike"].search(text) or NEGATIVE.search(text):
+        if is_update(text):
             changed.update(topic_keys(text))
             continue
         if len(text) > 340 or "?" in text or re.search(r"\b(?:тебе|тебя|ему|ей|вам|подарить)\b", text, re.I):

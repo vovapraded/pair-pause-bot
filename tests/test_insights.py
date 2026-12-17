@@ -89,6 +89,102 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("велосипеде", answer)
         self.assertNotIn("лыжи", answer)
 
+    async def test_self_gift_separates_personal_wishes_from_unrelated_questions(self):
+        self.cfg.names = ("Солнышко", "Котик")
+        self.add(1, "Может, на выходных сходим на выставку?", actor="B")
+        self.add(2, "Я подумываю о занятиях вокалом", 86400)
+        self.add(3, "А хотела бы начать весной", 86410, "B")
+        self.add(4, "Да, узнаю расписание", 86420)
+        self.add(5, "Хочу себе походный рюкзак", 2 * 86400, "B")
+        self.history.semantic.search = AsyncMock(return_value=[[1, 3, 5]])
+        good = {"id": 5, "quote": "походный рюкзак"}
+        self.ai.call.side_effect = [
+            {"points": [good, {"id": 3, "quote": "хотела бы"}], "advice": "Абонемент на выставки"},
+            {"points": [good], "advice": "Лёгкий рюкзак"},
+        ]
+        answer = await self.history.ask("Что подарить себе на НГ?", DAY, "B")
+        payload = self.ai.call.await_args.args[1]
+        self.assertEqual([m["id"] for m in payload["messages"]], [5])
+        self.assertIn("Лёгкий рюкзак", answer)
+        self.assertNotIn("выстав", answer)
+        self.assertNotIn("хотела", answer)
+
+    async def test_wish_includes_both_sides_of_its_own_exchange_only(self):
+        self.cfg.names = ("Котик", "Солнышко")
+        self.add(1, "Люблю море", actor="A")
+        self.add(2, "Как насчёт урока живописи?", 5000, "A")
+        self.add(3, "Я бы хотела попробовать акварель", 5001, "B")
+        self.add(4, "Акварель или масло?", 5002, "A")
+        self.add(5, "Точно акварель", 5003, "B")
+        self.add(6, "Другая тема", 12000, "A")
+        self.ai.call.return_value = {
+            "points": [{"id": 3, "quote": "попробовать акварель"}], "advice": "Набор акварели",
+        }
+        answer = await self.history.ask("Что подарить себе?", DAY, "B")
+        message, = self.ai.call.await_args.args[1]["messages"]
+        self.assertEqual(message["id"], 3)
+        self.assertEqual(message["before"], [{"actor": "A", "text": "Как насчёт урока живописи?"}])
+        self.assertEqual([m["actor"] for m in message["after"]], ["A", "B"])
+        self.assertIn("Точно акварель", message["after"][1]["text"])
+        self.assertIn("Набор акварели", answer)
+        self.assertNotIn("масло", answer)
+
+    async def test_questions_do_not_crowd_an_older_wish_out_of_the_sample(self):
+        self.cfg.names = ("Солнышко", "Котик")
+        for i in range(1, 151):
+            text = "Хотел бы научиться вязать тёплые шарфы" if i == 42 else "А хотела бы на ярмарку"
+            self.add(i, text, i * 3600, "B")
+        self.ai.call.return_value = {"points": [{"id": 42, "quote": "вязать"}], "advice": "Набор для вязания"}
+        answer = await self.history.ask("Что подарить себе?", DAY, "B")
+        self.assertIn("Набор для вязания", answer)
+        self.assertIn("123456/42", answer)
+
+    async def test_self_gift_cannot_use_an_update_or_a_neighbour_as_evidence(self):
+        self.cfg.names = ("Солнышко", "Котик")
+        self.add(1, "Хочу себе мольберт", actor="B")
+        self.add(2, "Мечтаю о поездке в горы", 5)
+        self.add(3, "Уже купил мольберт", 8000, "B")
+        for mid, quote in ((2, "о поездке"), (3, "купил мольберт")):
+            with self.subTest(mid=mid):
+                self.ai.call.return_value = {"points": [{"id": mid, "quote": quote}], "advice": "Неверная идея"}
+                answer = await self.history.ask("Что подарить себе?", DAY, "B")
+                payload = self.ai.call.await_args.args[1]
+                self.assertEqual([m["id"] for m in payload["updates"]], [3])
+                self.assertEqual([m["id"] for m in payload["messages"]], [1])
+                self.assertIn("без привязки", answer)
+                self.assertNotIn("Неверная идея", answer)
+                self.assertNotIn(quote, answer)
+
+    async def test_wrong_form_of_address_is_retried_without_changing_quotes(self):
+        self.cfg.names = ("Солнышко", "Котик")
+        for actor, right, wrong in (("A", "мечтала", "мечтал"), ("B", "мечтал", "мечтала")):
+            with self.subTest(actor=actor):
+                mid = 1 if actor == "A" else 2
+                self.add(mid, "Давно мечтаю о подзорной трубе", actor=actor)
+                point = {"id": mid, "quote": "мечтаю"}
+                self.ai.call.side_effect = [
+                    {"points": [point], "advice": f"Труба — ты давно {wrong} о ней."},
+                    {"points": [point], "advice": f"Труба — ты давно {right} о ней."},
+                ]
+                answer = await self.history.ask("Что себе подарить?", DAY, actor)
+                self.assertIn(f"ты давно {right} о ней", answer)
+                self.assertIn("«Давно мечтаю о подзорной трубе»", answer)
+
+    async def test_preferences_do_not_cite_an_implicit_question_or_a_context_turn(self):
+        self.cfg.names = ("Солнышко", "Котик")
+        self.add(1, "Я хотела бы выучить финский")
+        self.add(2, "А хотел бы взять пару уроков", 20)
+        self.add(3, "Обожаю иностранные языки", 30, "B")
+        self.ai.call.side_effect = [
+            {"mode": "preferences"},
+            {"points": [{"id": 1, "quote": "финский"}, {"id": 2, "quote": "пару уроков"},
+                        {"id": 3, "quote": "языки"}]},
+        ]
+        result = await self.history.ask("Что хочет Солнышко?", DAY, "B")
+        self.assertIn("финский", result)
+        self.assertNotIn("уроков", result)
+        self.assertNotIn("языки", result)
+
     async def test_self_gift_without_own_history_does_not_borrow_partners_wishes(self):
         self.add(1, "Мечтаю о поездке в горы.", actor="B")
         self.ai.call.return_value = {"points": [], "advice": "Настольная игра"}

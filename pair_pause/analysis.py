@@ -5,7 +5,7 @@ import re
 
 import httpx
 
-from .config import mentioned_roles
+from .config import mentioned_roles, participant_gender
 from .quota import DailyQuotaExceeded, QuotaBlocked, rejects_daily_quota, utc_day
 
 SCREEN = """За один проход проверь текущую реплику current. Формат JSON
@@ -139,6 +139,14 @@ class AI:
         # Resolve only usernames already present in the question or dialogue.
         mentions = mentioned_roles(self.cfg, content)
         system = instruction
+        if "asked_by" in payload or instruction.startswith(GUIDE):
+            for role, name in zip("AB", self.cfg.names, strict=True):
+                gender = participant_gender(name)
+                if gender:
+                    system += f"\n{role} ({name}) — {gender} род."
+                    if role == payload.get("asked_by"):
+                        example = "ты хотел" if gender == "мужской" else "ты хотела"
+                        system += f" К читателю обращайся в этом роде («{example}»). Цитаты сохраняй дословно."
         if mentions:
             people = {
                 role: {"name": name, "username": mentions[role]}
