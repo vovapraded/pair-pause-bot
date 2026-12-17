@@ -56,6 +56,66 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Предположение", result)
         self.assertIn("&lt;занятие&gt;", result)
 
+    async def test_self_recommendations_keep_the_asker_even_in_reply_to_partner(self):
+        self.add(1, "Обожаю театр.")
+        self.add(2, "Хочу выучить испанский.", 10, "B")
+        self.history.semantic.search = AsyncMock(return_value=[[1]])
+        for question, mode in (
+            ("Что себе подарить на Новый год?", "chat"),
+            ("Что мне подарить себе?", "preferences"),
+            ("Подбери подарок для себя", "recommend"),
+        ):
+            with self.subTest(question=question):
+                self.ai.call.side_effect = [
+                    {"mode": mode, "target": None},
+                    {"points": [{"text": "Театр", "quote": "Обожаю театр", "id": 1}], "advice": "Билет"},
+                ]
+                answer = await self.history.ask(question, DAY, "A", reply_id=2)
+                payload = self.ai.call.await_args.args[1]
+                self.assertEqual((payload["mode"], payload["target"]), ("recommend", "A"))
+                self.assertEqual(self.history.semantic.search.await_args.kwargs["actor"], "A")
+                self.assertEqual([m["id"] for m in payload["messages"]], [1])
+                self.assertIn("Билет", answer)
+
+    async def test_self_gift_without_own_history_does_not_borrow_partners_wishes(self):
+        self.add(1, "Мечтаю о поездке в горы.", actor="B")
+        self.ai.call.side_effect = [
+            {"mode": "recommend", "target": "B"},
+            {"points": [], "advice": "Настольная игра"},
+        ]
+        result = await self.history.ask("Что подарить себе?", DAY, "A")
+        self.assertEqual(self.ai.call.await_args.args[1]["messages"], [])
+        self.assertIn("Общая идея", result)
+
+    async def test_reflexive_pronoun_does_not_override_partner_or_joint_gift(self):
+        self.add(1, "Обожаю театр.")
+        self.add(2, "Хочу выучить испанский.", 10, "B")
+        for question, target in (
+            ("Что мне подарить ей, если она уже всё себе купила?", "A"),
+            ("Что нам подарить себе на двоих?", None),
+        ):
+            with self.subTest(question=question):
+                self.ai.call.side_effect = [
+                    {"mode": "recommend", "target": "A"},
+                    {"points": [], "advice": "Билеты в театр"},
+                ]
+                await self.history.ask(question, DAY, "B")
+                self.assertEqual(self.ai.call.await_args.args[1]["target"], target)
+
+    async def test_self_gift_drops_recommendation_if_its_source_changed(self):
+        self.add(1, "Хочу велосипед.")
+
+        def answer(prompt, payload, limit):
+            if "messages" not in payload:
+                return {"mode": "recommend"}
+            self.db.add_message(1, "A", START, "Уже купил велосипед.", START + 10, edited_at=START + 10)
+            return {"points": [{"text": "Мечта", "quote": "Хочу велосипед", "id": 1}], "advice": "Велосипед"}
+
+        self.ai.call.side_effect = answer
+        result = await self.history.ask("Что подарить себе?", DAY, "A")
+        self.assertIn("переписка изменилась", result)
+        self.assertNotIn("велосипед", result.casefold())
+
     async def test_unverified_personalization_is_not_a_fact(self):
         self.ai.call.side_effect = [
             {"mode": "recommend"}, {"points": [], "inference": "Любит горы", "advice": "Узнай про поход."}
