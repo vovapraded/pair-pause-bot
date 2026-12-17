@@ -2,6 +2,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -9,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import httpx
-from telegram import ChatPermissions, MessageEntity, Update
+from telegram import ChatPermissions, MessageEntity, TextQuote, Update
 from telegram.error import BadRequest, RetryAfter, TimedOut
 
 from pair_pause.analysis import AI, InvalidAnswer, advice_key, read_advice
@@ -18,6 +19,7 @@ from pair_pause.config import Config
 from pair_pause.import_history import read_export
 from pair_pause.memory import Memory, Moderation
 from pair_pause.quota import DailyQuotaExceeded
+from pair_pause.semantic import DIM
 
 UTC = timezone.utc
 STAMP = 1_800_000_000
@@ -573,9 +575,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await self.app.command(command, self.ctx)
             self.assertEqual(self.mem.state("pause_until"), STAMP + seconds)
             keyboard = command.message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
-            self.assertEqual([row[0].callback_data for row in keyboard], ["focus:remember", "pause:release"])
+            self.assertEqual(
+                [row[0].callback_data for row in keyboard], ["focus:remember", "focus:clear", "pause:release"]
+            )
             self.assertIn("Я помню о тебе", keyboard[0][0].text)
-            self.assertEqual(keyboard[1][0].text, "Выйти из фокуса")
+            self.assertEqual(keyboard[1][0].text, "Стереть всё")
+            self.assertEqual(keyboard[2][0].text, "Выйти из фокуса")
             restarted = self.restart()
             for who, message_id, chat in ((40, mid + 1000, None), (30, mid + 1000, -321), (20, 999, None)):
                 await restarted.release(self.release_button(who, mid + 1, message_id, chat), self.ctx)
@@ -639,6 +644,191 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await restarted.release(self.release_button(30, 7, 1001), self.ctx)
             self.assertEqual(self.mem.state("pause_until"), STAMP + 60 + 1800)
 
+    async def test_focus_replies_retarget_quoted_media_and_text_after_restart(self):
+        self.cfg = replace(self.cfg, names=("🌞 Солнышко", "Котик"))
+        app = self.restart()
+        await app.command(self.update(10, 20, "/focus 1 минуту"), self.ctx)
+        first = self.update(11, 20, None)
+        first.message.photo = [NS(file_id="photo")]
+        first.message.caption = "🍎 Чай с мёдом"
+        first.message.caption_entities = (MessageEntity("bold", 3, 3),)
+        first.message.reply_to_message = self.update(8, 30, "Выбери напиток").message
+        first.message.quote = TextQuote("напиток", 7)
+        second = self.update(12, 30, "Давай")
+        second.message.reply_to_message = first.message
+        second.message.quote = TextQuote("Чай", 3, [MessageEntity("bold", 0, 3)])
+        third = self.update(13, 20, None)
+        third.message.voice = NS(file_id="voice")
+        third.message.reply_to_message = second.message
+        for item in (first, second, third):
+            await app.message(item, self.ctx)
+        self.bot.send_photo.return_value = NS(message_id=2001)
+        self.bot.send_message.side_effect = [RetryAfter(5), NS(message_id=2002)]
+        self.bot.send_voice.return_value = NS(message_id=2003)
+        with patch("pair_pause.bot.now", return_value=STAMP + 60):
+            await self.restart().focus.tick(self.bot)
+        self.bot.send_voice.assert_not_awaited()
+        with patch("pair_pause.bot.now", return_value=STAMP + 65):
+            await self.restart().focus.tick(self.bot)
+        self.bot.send_photo.assert_awaited_once()
+        photo = self.bot.send_photo.await_args.kwargs
+        first_reply = photo["reply_parameters"]
+        self.assertEqual((first_reply.message_id, first_reply.quote, first_reply.quote_position), (8, "напиток", 7))
+        position = len(photo["caption"].split("Чай")[0].encode("utf-16-le")) // 2
+        for call in self.bot.send_message.await_args_list:
+            reply = call.kwargs["reply_parameters"]
+            self.assertEqual((reply.message_id, reply.quote, reply.quote_position), (2001, "Чай", position))
+            self.assertEqual(reply.quote_entities, (MessageEntity("bold", 0, 3),))
+        self.assertEqual(self.bot.send_voice.await_args.kwargs["reply_parameters"].message_id, 2002)
+        self.assertEqual(self.mem.db.execute("SELECT COUNT(*) FROM focus_replies").fetchone()[0], 0)
+        self.assertEqual([r["text"] for r in self.mem.history_rows(0, STAMP + 1)], ["🍎 Чай с мёдом", "Давай"])
+
+    async def test_focus_quote_or_target_gone_still_delivers_and_ignores_outside_chat(self):
+        await self.app.command(self.update(10, 20, "/focus 1 минуту"), self.ctx)
+        for mid, chat in ((11, self.cfg.chat), (12, self.cfg.chat), (13, -321)):
+            update = self.update(mid, 20, "Пойдём")
+            update.message.reply_to_message = self.update(7, 30, "В парк", chat).message
+            update.message.quote = TextQuote("парк", 2)
+            await self.app.message(update, self.ctx)
+        self.bot.send_message.side_effect = [
+            BadRequest("Quote not found"), NS(message_id=2001),
+            BadRequest("Message to be replied not found"), NS(message_id=2002), NS(message_id=2003),
+        ]
+        await self.app.release(self.release_button(30, 14, 1010), self.ctx)
+        await self.app.focus.tick(self.bot)
+        calls = self.bot.send_message.await_args_list
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(calls[0].kwargs["reply_parameters"].quote, "парк")
+        self.assertIsNone(calls[1].kwargs["reply_parameters"].quote)
+        self.assertEqual(calls[1].kwargs["reply_parameters"].message_id, 7)
+        self.assertTrue(calls[2].kwargs["reply_parameters"].allow_sending_without_reply)
+        for call in calls[-2:]:
+            self.assertNotIn("reply_parameters", call.kwargs)
+        self.assertEqual(self.mem.history_count(0, STAMP + 1), 3)
+
+    async def clear_focus(self, uid, token, card=1001, chat=None):
+        click = self.release_button(uid, token, card, chat)
+        click.callback_query.data = "focus:clear"
+        await self.app.focus.callback(click, self.ctx)
+        return click.callback_query.answer.await_args
+
+    async def test_focus_clear_is_scoped_does_not_leak_quotes_and_keeps_timer_and_taps(self):
+        command = self.update(1, 20, "/focus 1 минуту")
+        await self.app.command(command, self.ctx)
+        self.assertIn("Первый — 0\nВторой — 0", command.message.reply_text.await_args.args[0])
+        await self.app.focus.callback(self.release_button(20, 2, 1001), self.ctx)
+        parent = self.update(3, 20, "Загадка")
+        child = self.update(4, 30, "Отгадка")
+        child.message.reply_to_message = parent.message
+        child.message.quote = TextQuote("Загадка", 0)
+        sticker = self.update(5, 20, None)
+        sticker.message.sticker = NS(file_id="sticker")
+        for update in (parent, child, sticker):
+            await self.app.message(update, self.ctx)
+        await self.app.focus.tick(self.bot)
+        self.assertIn("Первый — 2\nВторой — 1", self.bot.edit_message_text.await_args.kwargs["text"])
+        self.assertTrue((await self.clear_focus(20, 6)).kwargs["show_alert"])
+        await self.clear_focus(20, 6)  # Redelivery of the same click is not confirmation.
+        await self.clear_focus(30, 7)
+        await self.clear_focus(20, 8, 555)
+        await self.clear_focus(20, 9, chat=-555)
+        await self.clear_focus(50, 10)
+        self.assertEqual(self.mem.db.execute("SELECT COUNT(*) FROM focus_messages").fetchone()[0], 3)
+        await self.clear_focus(20, 11)
+        await self.app.focus.tick(self.bot)
+        active = self.bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("Первый — 0\nВторой — 1", active)
+        self.assertIn("· Первый", active)
+        self.assertEqual(self.app.focus.active(), 1001)
+        self.assertEqual(self.mem.db.execute("SELECT COUNT(*) FROM focus_replies").fetchone()[0], 0)
+        self.app = self.restart()
+        await self.app.message(parent, self.ctx)
+        parent.message.delete.assert_awaited_once()
+        self.bot.send_message.return_value = NS(message_id=2000)
+        with patch("pair_pause.bot.now", return_value=STAMP + 60):
+            await self.clear_focus(30, 12)
+            await self.app.focus.tick(self.bot)
+        self.bot.send_message.assert_awaited_once()
+        self.assertNotIn("reply_parameters", self.bot.send_message.await_args.kwargs)
+        self.bot.send_sticker.assert_not_awaited()
+        self.assertEqual([r["text"] for r in self.mem.history_rows(0, STAMP + 1)], ["Отгадка"])
+        self.assertEqual(self.mem.history_hits(0, STAMP + 1, "Загадка"), [])
+
+    async def test_focus_clear_requires_fresh_confirmation_if_own_queue_changes(self):
+        await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        await self.app.message(self.update(2, 30, "Один"), self.ctx)
+        await self.clear_focus(30, 3)
+        await self.app.message(self.update(4, 30, "Два"), self.ctx)
+        self.assertTrue((await self.clear_focus(30, 5)).kwargs["show_alert"])
+        with patch("pair_pause.bot.now", return_value=STAMP + 16):
+            self.assertTrue((await self.clear_focus(30, 6)).kwargs["show_alert"])
+            self.assertEqual(self.mem.db.execute("SELECT COUNT(*) FROM focus_messages").fetchone()[0], 2)
+            await self.clear_focus(30, 7)
+        self.assertEqual(self.mem.db.execute("SELECT COUNT(*) FROM focus_messages").fetchone()[0], 0)
+
+    async def test_focus_rag_indexes_only_delivered_words_and_captions_by_visible_id(self):
+        self.cfg = replace(self.cfg, semantic_search=True)
+        self.app = self.restart()
+        await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        await self.app.message(self.update(2, 20, "Черновик"), self.ctx)
+        await self.clear_focus(20, 3)
+        await self.clear_focus(20, 4)
+        await self.app.message(self.update(5, 20, "Мечтаю увидеть маяк"), self.ctx)
+        photo = self.update(6, 30, None)
+        photo.message.photo = [NS(file_id="photo")]
+        photo.message.caption = "Зелёный берег"
+        await self.app.message(photo, self.ctx)
+        voice = self.update(7, 30, None)
+        voice.message.voice = NS(file_id="voice")
+        await self.app.message(voice, self.ctx)
+        index = self.app.history.semantic
+        self.assertFalse(index.pending())
+        self.assertEqual(self.mem.history_hits(0, STAMP + 1, "маяк"), [])
+        self.bot.send_message.return_value = NS(message_id=3001)
+        self.bot.send_photo.return_value = NS(message_id=3002)
+        self.bot.send_voice.return_value = NS(message_id=3003)
+        await self.app.release(self.release_button(30, 8, 1001), self.ctx)
+        await self.app.focus.tick(self.bot)
+        self.assertEqual(self.mem.history_hits(0, STAMP + 1, "маяк", actor="A"), [3001])
+        self.assertEqual(self.mem.history_hits(0, STAMP + 1, "берег", actor="B"), [3002])
+        pending = index.pending()
+        self.assertEqual([(r["id"], r["text"]) for r in pending],
+                         [(3002, "Зелёный берег"), (3001, "Мечтаю увидеть маяк")])
+        # Only the model response is synthetic. Exercise the real vector store and retrieval path.
+        coast, lighthouse = [1] + [0] * (DIM - 1), [0, 1] + [0] * (DIM - 2)
+        self.ai.post.side_effect = [
+            httpx.Response(200, json={"result": {"data": vectors}})
+            for vectors in ([coast, lighthouse], [lighthouse], [coast])
+        ]
+        await index.index(pending)
+        self.assertFalse(index.pending())
+        history = self.restart().history
+        self.assertEqual(await history.candidates(["башня"], 0, STAMP + 1), [3001, 3002])
+        found = await history.retrieve(["побережье"], 0, STAMP + 1, {}, None)
+        self.assertEqual([(r["id"], r["actor"]) for r in found], [(3001, "A"), (3002, "B")])
+
+    async def test_focus_slow_counter_edit_does_not_delay_deletion_or_lose_the_next_refresh(self):
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def edit(**kwargs):
+            started.set()
+            await finish.wait()
+
+        self.bot.edit_message_text.side_effect = edit
+        await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        await self.app.message(self.update(2, 20, "Первое"), self.ctx)
+        tick = asyncio.create_task(self.app.focus.tick(self.bot))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            second = self.update(3, 30, "Второе")
+            await asyncio.wait_for(self.app.message(second, self.ctx), 1)
+            second.message.delete.assert_awaited_once()
+        finally:
+            finish.set()
+            await tick
+        await self.app.focus.tick(self.bot)
+        self.assertIn("Первый — 1\nВторой — 1", self.bot.edit_message_text.await_args.kwargs["text"])
+
     async def test_focus_tap_log_is_scoped_ordered_and_kept_on_exit(self):
         await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
         for click in (
@@ -655,8 +845,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await self.app.focus.tick(self.bot)
         active = self.bot.edit_message_text.await_args.kwargs
         self.assertEqual(active["message_id"], 1001)
-        self.assertEqual(active["text"].count("Второй"), 1)
-        self.assertEqual(len(active["reply_markup"].inline_keyboard), 2)
+        self.assertEqual(active["text"].count("· Второй"), 1)
+        self.assertEqual(len(active["reply_markup"].inline_keyboard), 3)
         restarted = self.restart()
         with patch("pair_pause.bot.now", return_value=STAMP + 12):
             for idx in (6, 7):

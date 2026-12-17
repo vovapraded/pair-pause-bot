@@ -56,7 +56,7 @@ MODERATION_ARGS = {
 }
 HELP = """Я помогаю взять паузу в споре.
 /automute — выбрать реакцию на агрессию. Можно оставить советы без мута или совсем отключить проверку.
-/focus 30 минут или /focus 2 часа — я удалю ваши сообщения и верну их в чат после фокуса. Нажмите «Я помню о тебе ❤️» или завершите фокус досрочно.
+/focus 30 минут или /focus 2 часа — я верну ваши сообщения в чат после фокуса. «Стереть всё» очищает только твою очередь. Выйти может каждый.
 /horoscope — время тихого гороскопа для двоих. Изменить его можно через /horoscope 09:30.
 /checkin — время вечернего опроса. Изменить: /checkin 22:45.
 /diary — запись за сегодня. Для просмотра и правки другого дня: /diary ДД.ММ.ГГГГ.
@@ -794,7 +794,9 @@ def main():
     app.add_error_handler(handlers.error)
     app.add_handler(CallbackQueryHandler(handlers.moderation_callback, pattern=r"^automute:[0-9]+:[012]$"))
     app.add_handler(CallbackQueryHandler(handlers.feedback, pattern=r"^pause:(yes|no)$"))
-    app.add_handler(CallbackQueryHandler(handlers.focus.callback, pattern=r"^focus:(remember|page:[0-9]{1,9})$"))
+    app.add_handler(CallbackQueryHandler(
+        handlers.focus.callback, pattern=r"^focus:(remember|clear|page:[0-9]{1,9})$"
+    ))
     app.add_handler(CallbackQueryHandler(handlers.release, pattern=r"^pause:release$"))
     app.add_handler(
         ChatMemberHandler(handlers.member_changed, ChatMemberHandler.CHAT_MEMBER, chat_id=cfg.chat)

@@ -188,11 +188,11 @@ class Memory:
         with self.db:
             return self._write_history(rows, importing=True)
 
-    def finish_focus_message(self, source, visible):
+    def finish_focus_message(self, source, visible, shift=0):
         """Publish the original words under the visible Telegram ID, outside moderation."""
         with self.db:
             row = self.db.execute(
-                "SELECT actor,stamp,body FROM focus_messages WHERE id=?", (source,)
+                "SELECT actor,stamp,body,card FROM focus_messages WHERE id=?", (source,)
             ).fetchone()
             if row["body"]:
                 self._write_history([
@@ -200,6 +200,14 @@ class Memory:
                 ])
             if source != visible:
                 self.db.execute("INSERT INTO focus_delivered VALUES (?,?)", (source, visible))
+                # Move queued replies and UTF-16 quote positions in the same commit as the parent.
+                self.db.execute(
+                    "UPDATE focus_replies SET parent=?,position=position+? WHERE parent=?",
+                    (visible, shift, source),
+                )
+            else:
+                self.db.execute("UPDATE focus_cards SET dirty=1 WHERE id=? AND closed=0", (row["card"],))
+            self.db.execute("DELETE FROM focus_replies WHERE source=?", (source,))
             self.db.execute("DELETE FROM focus_messages WHERE id=?", (source,))
 
     def exclude_message(self, mid, actor, stamp, changed):

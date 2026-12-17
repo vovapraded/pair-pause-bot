@@ -5,12 +5,13 @@ import json
 import logging
 from datetime import datetime
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, ReplyParameters
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
 LOG = logging.getLogger(__name__)
 KEYBOARD = InlineKeyboardMarkup([
     [InlineKeyboardButton("Я помню о тебе ❤️", callback_data="focus:remember")],
+    [InlineKeyboardButton("Стереть всё", callback_data="focus:clear")],
     [InlineKeyboardButton("Выйти из фокуса", callback_data="pause:release")],
 ])
 MEDIA = ("photo", "animation", "video", "voice", "audio", "video_note", "sticker", "document")
@@ -49,6 +50,7 @@ class Focus:
         self.cfg, self.memory, self.db = cfg, memory, memory.db
         self.lock, self.now = lock, clock
         self.wake = asyncio.Event()
+        self.clear_requests = {}
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS focus_cards (
                 id INTEGER PRIMARY KEY, deadline INTEGER NOT NULL, early INTEGER DEFAULT 0,
@@ -62,6 +64,12 @@ class Focus:
                 removed INTEGER DEFAULT 0, headed INTEGER DEFAULT 0, retry_at INTEGER DEFAULT 0,
                 rejected INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS focus_delivered (source INTEGER PRIMARY KEY, visible INTEGER UNIQUE);
+            CREATE TABLE IF NOT EXISTS focus_erased (id INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS focus_replies (
+                source INTEGER PRIMARY KEY, parent INTEGER NOT NULL, quote TEXT, position INTEGER,
+                entities TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS focus_replies_parent ON focus_replies(parent);
+            UPDATE focus_cards SET dirty=1 WHERE closed=0;
         """)
 
     def label(self, actor, stamp):
@@ -74,14 +82,21 @@ class Focus:
             text = "🎯 Фокус завершён досрочно." if early else "🎯 Фокус завершён."
         else:
             end = datetime.fromtimestamp(deadline, self.cfg.zone)
+            counts = dict(self.db.execute(
+                "SELECT actor,COUNT(*) FROM focus_messages WHERE card=? GROUP BY actor", (card,)
+            ))
             text = (
                 f"🎯 Фокус до {end:%H:%M (%d.%m.%Y)}\n\n"
                 "Пишите друг другу. Я сразу удалю текст и медиа, а после фокуса верну их в чат. "
-                "Уведомление может успеть прийти. Завершить фокус раньше может каждый."
+                "Уведомление может успеть прийти. Завершить фокус раньше может каждый.\n\n"
+                "📬 В очереди\n"
+                f"{self.cfg.names[0]} — {counts.get('A', 0)}\n"
+                f"{self.cfg.names[1]} — {counts.get('B', 0)}\n"
+                "«Стереть всё» удалит только твои сообщения из очереди."
             )
         count = self.db.execute("SELECT COUNT(*) FROM focus_taps WHERE card=?", (card,)).fetchone()[0]
         # Keep every press accessible within Telegram's message length limit.
-        size = max(1, 3700 // (19 + max(map(len, self.cfg.names))))
+        size = max(1, 3600 // (19 + max(map(len, self.cfg.names))))
         last = (count - 1) // size
         page = last if page is None else min(page, last)
         if count:
@@ -157,6 +172,13 @@ class Focus:
             if self.active() != card:
                 await query.answer("Этот фокус уже закончился.")
                 return
+            if query.data == "focus:clear":
+                notice, alert = self.clear_queue(card, actor, query.id)
+                await query.answer(notice, show_alert=alert)
+                return
+            if query.data != "focus:remember":
+                await query.answer()
+                return
             with self.db:
                 self.db.execute(
                     "INSERT OR IGNORE INTO focus_taps VALUES (?,?,?,?)", (query.id, card, self.now(), actor)
@@ -164,6 +186,35 @@ class Focus:
                 self.db.execute("UPDATE focus_cards SET dirty=1,page=NULL WHERE id=?", (card,))
             self.wake.set()
             await query.answer("❤️")
+
+    def clear_queue(self, card, actor, token):
+        # Confirmation is private to the clicker. The shared keyboard never changes owners.
+        rows = self.db.execute(
+            "SELECT id,removed FROM focus_messages WHERE card=? AND actor=? ORDER BY id", (card, actor)
+        ).fetchall()
+        if not rows:
+            return "Твоя очередь уже пуста.", False
+        snapshot = (card, len(rows), rows[-1]["id"])
+        previous, first_token, expires = self.clear_requests.get(actor, (None, None, 0))
+        if previous != snapshot or self.now() >= expires or first_token == token:
+            self.clear_requests[actor] = (snapshot, token, self.now() + 15)
+            return (
+                f"Стереть все твои сообщения из очереди ({len(rows)})? "
+                "Для подтверждения нажми «Стереть всё» ещё раз в течение 15 секунд.",
+                True,
+            )
+        del self.clear_requests[actor]
+        with self.db:
+            # Keep only IDs to ignore redeliveries. A partner's reply must not expose an erased quote.
+            ids = [(row["id"],) for row in rows]
+            self.db.executemany("INSERT INTO focus_erased VALUES (?)", ids)
+            self.db.executemany("DELETE FROM focus_replies WHERE source=?1 OR parent=?1", ids)
+            self.db.execute("DELETE FROM focus_messages WHERE card=? AND actor=?", (card, actor))
+            self.db.execute("UPDATE focus_cards SET dirty=1 WHERE id=?", (card,))
+        self.wake.set()
+        if any(not row["removed"] for row in rows):
+            return "Твоя очередь очищена. Проверь чат, удаление некоторых оригиналов не подтверждено.", True
+        return "Твоя очередь очищена. Фокус продолжается.", False
 
     def end_early(self, card, stamp, update_id):
         # The same worker handles the final edit and delivery for both ways to end focus.
@@ -178,12 +229,31 @@ class Focus:
 
     def known(self, mid):
         return self.db.execute(
-            "SELECT 1 FROM focus_messages WHERE id=? UNION ALL SELECT 1 FROM focus_delivered WHERE source=?",
-            (mid, mid),
+            """SELECT 1 FROM focus_messages WHERE id=?1 UNION ALL SELECT 1 FROM focus_delivered WHERE source=?1
+               UNION ALL SELECT 1 FROM focus_erased WHERE id=?1""", (mid,)
         ).fetchone() is not None
 
     def restored(self, mid):
         return self.db.execute("SELECT 1 FROM focus_delivered WHERE visible=?", (mid,)).fetchone() is not None
+
+    def save_reply(self, msg):
+        parent = getattr(msg, "reply_to_message", None)
+        if parent is None:
+            # Telegram may represent a reply across forum topics as an external reply.
+            parent = getattr(msg, "external_reply", None)
+        parent_id = getattr(parent, "message_id", None)
+        chat = getattr(parent, "chat_id", None) or getattr(getattr(parent, "chat", None), "id", None)
+        if not parent_id or chat != self.cfg.chat:
+            return
+        if self.db.execute("SELECT 1 FROM focus_erased WHERE id=?", (parent_id,)).fetchone():
+            return
+        quote = getattr(msg, "quote", None)
+        entities = [e.to_dict() for e in getattr(quote, "entities", ()) or ()]
+        self.db.execute(
+            "INSERT INTO focus_replies(source,parent,quote,position,entities) VALUES (?,?,?,?,?)",
+            (msg.message_id, parent_id, quote.text if quote else None,
+             quote.position if quote else None, json.dumps(entities)),
+        )
 
     async def capture(self, msg, actor, thread):
         mid = msg.message_id
@@ -203,6 +273,9 @@ class Focus:
                        VALUES (?,?,?,?,?,?,?)""",
                     (mid, card, stamp, actor, thread, msg.text or msg.caption or "", data),
                 )
+                self.save_reply(msg)
+                self.db.execute("UPDATE focus_cards SET dirty=1 WHERE id=?", (card,))
+            self.wake.set()
             try:
                 await msg.delete()
             except (BadRequest, Forbidden) as exc:
@@ -240,6 +313,9 @@ class Focus:
         text, keyboard = self.card_view(
             row["deadline"], card, finished=finished, early=row["early"], page=row["page"]
         )
+        # Clear before the network call. New captures can request another refresh while this one runs.
+        with self.db:
+            self.db.execute("UPDATE focus_cards SET dirty=0 WHERE id=?", (card,))
         try:
             await bot.edit_message_text(
                 chat_id=self.cfg.chat, message_id=card, text=text, reply_markup=keyboard
@@ -248,14 +324,44 @@ class Focus:
             # Even a removed announcement must not prevent delivery.
             if "message is not modified" not in str(exc).casefold():
                 LOG.warning("Focus card unavailable (%s)", type(exc).__name__)
+        except TelegramError:
+            with self.db:
+                self.db.execute("UPDATE focus_cards SET dirty=1 WHERE id=?", (card,))
+            raise
+        if not finished:
+            return
         with self.db:
-            if finished and not keyboard:
+            if not keyboard:
                 self.db.execute("DELETE FROM focus_cards WHERE id=?", (card,))
                 self.db.execute("DELETE FROM focus_taps WHERE card=?", (card,))
             else:
-                self.db.execute("UPDATE focus_cards SET dirty=0,closed=? WHERE id=?", (finished, card))
-            if finished and self.memory.state("pause_message") == card:
+                self.db.execute("UPDATE focus_cards SET closed=1 WHERE id=?", (card,))
+            if self.memory.state("pause_message") == card:
                 self.memory.state_set("pause_message", 0)
+
+    async def send_reply(self, bot, send, source, **kwargs):
+        reply = self.db.execute(
+            "SELECT * FROM focus_replies WHERE source=?", (source,)
+        ).fetchone()
+        if not reply:
+            return await send(**kwargs)
+        params = ReplyParameters(
+            message_id=reply["parent"], allow_sending_without_reply=True,
+            quote=reply["quote"], quote_position=reply["position"],
+            quote_entities=MessageEntity.de_list(json.loads(reply["entities"]), bot),
+        )
+        # If Telegram rejects a stale quote, try the parent alone. If it is gone, send normally.
+        while True:
+            try:
+                return await send(**kwargs, reply_parameters=params)
+            except BadRequest as exc:
+                reason = str(exc).casefold()
+                if params.quote and "quote" in reason:
+                    params = ReplyParameters(message_id=reply["parent"], allow_sending_without_reply=True)
+                elif "reply" in reason or "replied" in reason:
+                    return await send(**kwargs)
+                else:
+                    raise
 
     async def send(self, bot, row):
         data = json.loads(row["payload"])
@@ -264,35 +370,52 @@ class Focus:
         body = row["body"]
         prefix = self.label(row["actor"], row["stamp"]) + "\n"
         entities = MessageEntity.de_list(data["entities"], bot)
+        shift = len(prefix.encode("utf-16-le")) // 2
         # A participant can send a longer caption than a bot. Preserve it as a separate text.
         header = None
-        if kind and len(body) > 1024:
+        long_caption = kind and len(body) > 1024
+        if long_caption:
             header = dict(text=prefix + body, entities=MessageEntity.shift_entities(prefix, entities))
             body, entities = "", ()
         elif kind in ("sticker", "video_note") or len(prefix + body) > (1024 if kind else 4096):
             header = dict(text=prefix.rstrip())
+            shift = 0
         else:
             body = prefix + body
             entities = MessageEntity.shift_entities(prefix, entities)
-        if header and not row["headed"]:
-            await bot.send_message(**target, **header, disable_web_page_preview=True)
+        header_id = row["headed"]
+        if header and not header_id:
+            if long_caption:
+                sent = await self.send_reply(
+                    bot, bot.send_message, row["id"], **target, **header, disable_web_page_preview=True
+                )
+            else:
+                sent = await bot.send_message(**target, **header, disable_web_page_preview=True)
+            header_id = sent.message_id
             with self.db:
-                self.db.execute("UPDATE focus_messages SET headed=1 WHERE id=?", (row["id"],))
+                self.db.execute("UPDATE focus_messages SET headed=? WHERE id=?", (header_id, row["id"]))
         if not kind:
-            return await bot.send_message(**target, text=body, entities=entities, disable_web_page_preview=True)
+            sent = await self.send_reply(
+                bot, bot.send_message, row["id"], **target, text=body, entities=entities,
+                disable_web_page_preview=True,
+            )
+            return sent.message_id, shift
         if kind not in ("sticker", "video_note"):
             target.update(caption=body, caption_entities=entities)
         if data.get("has_spoiler"):
             target["has_spoiler"] = True
-        return await getattr(bot, f"send_{kind}")(**target, **{kind: data["file_id"]})
+        send = getattr(bot, f"send_{kind}")
+        target[kind] = data["file_id"]
+        if long_caption and header_id > 1:
+            # The text, including any quotable part, lives on the separate caption.
+            await send(**target, reply_parameters=ReplyParameters(header_id, allow_sending_without_reply=True))
+            return header_id, shift
+        sent = await self.send_reply(bot, send, row["id"], **target)
+        return sent.message_id, shift
 
     async def tick(self, bot):
         """One worker drains the queue. SQLite is the source of truth across restarts."""
         async with self.lock:
-            for card in self.db.execute(
-                "SELECT * FROM focus_cards WHERE (closed=0 AND deadline<=?) OR dirty=1", (self.now(),)
-            ).fetchall():
-                await self.refresh(bot, card)
             pending = self.db.execute(
                 "SELECT id FROM focus_messages WHERE removed=0 AND retry_at<=? ORDER BY id", (self.now(),)
             ).fetchall()
@@ -307,17 +430,27 @@ class Focus:
                     self.defer(mid, exc)
                     continue
                 self.removed(mid)
+        # The single worker serializes edits without delaying deletions behind a card update.
+        cards = self.db.execute(
+            "SELECT id FROM focus_cards WHERE (closed=0 AND deadline<=?) OR dirty=1", (self.now(),)
+        ).fetchall()
+        for (mid,) in cards:
+            card = self.db.execute("SELECT * FROM focus_cards WHERE id=?", (mid,)).fetchone()
+            if card:
+                await self.refresh(bot, card)
 
         while True:
             row = self.db.execute(
                 """SELECT m.* FROM focus_messages m LEFT JOIN focus_cards c ON c.id=m.card
                    WHERE (c.id IS NULL OR c.closed=1) AND (m.rejected=0 OR m.retry_at<=?)
+                     AND NOT EXISTS (SELECT 1 FROM focus_replies r JOIN focus_messages p ON p.id=r.parent
+                                     WHERE r.source=m.id)
                    ORDER BY m.id LIMIT 1""", (self.now(),)
             ).fetchone()
             if not row or not row["removed"] or row["retry_at"] > self.now():
                 break
             try:
-                sent = await self.send(bot, row)
+                visible, shift = await self.send(bot, row)
             except BadRequest:
                 # One unavailable file or closed topic must not strand all later messages.
                 LOG.warning("Focus delivery rejected, keeping a copy for retry")
@@ -336,7 +469,7 @@ class Focus:
                 LOG.warning("Focus delivery delayed (%s)", type(exc).__name__)
                 self.defer(row["id"], exc)
                 break
-            self.memory.finish_focus_message(row["id"], sent.message_id)
+            self.memory.finish_focus_message(row["id"], visible, shift)
 
     async def run(self, bot):
         while True:
