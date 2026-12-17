@@ -341,13 +341,7 @@ class History:
         if (not direct and not previous and not self.db.history_count(*ALL_TIME)
                 and re.search(r"(?i)\b(?:решили|договорились|переписк\w*|обсуждали|писали)\b", question)):
             return "В истории пока нет сообщений. Я начну с ваших следующих реплик в группе."
-        try:
-            plan = {"mode": direct} if direct else await self.ai.call(PLAN, params, 480)
-        except DailyQuotaExceeded:
-            raise
-        except httpx.HTTPStatusError as exc:
-            LOG.warning("History request failed stage=plan status=%d", exc.response.status_code)
-            raise
+        plan = {"mode": direct} if direct else await self.ai.call(PLAN, params, 480)
         mode = direct or route(plan, question, references)
         if mode == "preferences" and references:
             plan = {**plan, "target": next(iter(references)) if len(references) == 1 else None}
@@ -595,12 +589,15 @@ class History:
         except DailyQuotaExceeded:
             raise
         except (InvalidAnswer, httpx.HTTPError) as exc:
+            gift = for_reader and SELF_GIFT.match(payload["question"])
+            if not rows and not gift:
+                raise
             if isinstance(exc, httpx.HTTPStatusError):
                 LOG.warning("History request failed stage=%s status=%d", mode, exc.response.status_code)
-            if for_reader and SELF_GIFT.match(payload["question"]):
+            else:
+                LOG.warning("History request failed (%s)", type(exc).__name__)
+            if gift:
                 return self.gift_fallback(payload["reader"], rows)
-            if not rows:
-                raise
             matched = [selected[mid] for mid in ids if mid in selected]
             if mode == "relationship":
                 lines = ["Не удалось проверить выводы по этим примерам."]
@@ -732,8 +729,8 @@ class History:
                     selected = [mid for mid in ids if type(mid) is int and mid in passages] or selected
             except DailyQuotaExceeded:
                 raise
-            except (InvalidAnswer, httpx.HTTPError):
-                pass  # Keep the fused ranking if the optional reranker is down.
+            except (InvalidAnswer, httpx.HTTPError) as exc:
+                LOG.warning("History reranking unavailable (%s)", type(exc).__name__)
         centres = selected[:8]
         found = {r["id"]: r for mid in centres for r in passages[mid]}
         if reply_id:
@@ -811,7 +808,8 @@ class History:
                 points = verified_points(result, selected)
             except DailyQuotaExceeded:
                 raise
-            except (httpx.HTTPError, InvalidAnswer):
+            except (httpx.HTTPError, InvalidAnswer) as exc:
+                LOG.warning("History verification failed (%s)", type(exc).__name__)
                 return self.current_quotes([originals[p["id"]] for p in points])
         if not self.sources_current(originals[p["id"]] for p in points):
             return CHANGED

@@ -1,0 +1,22 @@
+[Unit]
+Description=Pair Pause private error and resource notifications
+After=network.target
+
+[Service]
+User=pairpause
+WorkingDirectory=/opt/pair-pause-bot
+EnvironmentFile=/etc/pair-pause/telegram.env
+EnvironmentFile=/etc/pair-pause/group.env
+RuntimeDirectory=pair-pause-alerts
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+ExecStart=/opt/pair-pause-bot/.venv/bin/python -B -m pair_pause.monitor
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

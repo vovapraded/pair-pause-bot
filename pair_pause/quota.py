@@ -36,6 +36,7 @@ def record_quota_error(db, error):
     # A local block must never turn an analytics estimate into an API rejection.
     if isinstance(error, DailyQuotaExceeded) and error.day == utc_day():
         stamp = error.day.toordinal()
+        LOG.warning("Daily AI quota rejected", extra={"area": "exhausted", "failure": error})
         db.set_states(quota_empty=stamp, quota_rejected=stamp)
 
 
@@ -117,6 +118,7 @@ class Quota:
             return 0
         if used >= DAILY_NEURONS:
             if not self.is_empty(day):
+                LOG.warning("Daily AI quota exhausted", extra={"area": "exhausted"})
                 self.db.state_set("quota_empty", day.toordinal())
             return 0
         if self.is_empty(day):

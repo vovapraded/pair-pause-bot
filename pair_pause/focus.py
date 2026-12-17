@@ -127,7 +127,8 @@ class Focus:
                 return
             try:
                 me = await bot.get_chat_member(self.cfg.chat, bot.id)
-            except TelegramError:
+            except TelegramError as exc:
+                LOG.warning("Focus permission check failed (%s)", type(exc).__name__)
                 await msg.reply_text("Не удалось проверить право удалять сообщения. Попробуй ещё раз.")
                 return
             group_admin = msg.chat.type == "group" and me.status == "administrator"
@@ -445,9 +446,11 @@ class Focus:
                     await bot.delete_message(self.cfg.chat, mid)
                 except (BadRequest, Forbidden) as exc:
                     if "message to delete not found" not in str(exc).casefold():
+                        LOG.warning("Focus deletion retry rejected (%s)", type(exc).__name__)
                         self.memory.finish_focus_message(mid, mid)
                         continue
                 except TelegramError as exc:
+                    LOG.warning("Focus deletion delayed (%s)", type(exc).__name__)
                     self.defer(mid, exc)
                     continue
                 self.removed(mid)

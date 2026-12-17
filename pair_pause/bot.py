@@ -24,7 +24,7 @@ from telegram.ext import (
     filters,
 )
 
-from . import dialogue
+from . import alerts, dialogue
 from .analysis import AI, InvalidAnswer, advice_key
 from .config import Config
 from .diary import Diary
@@ -309,10 +309,10 @@ class PairBot:
                     await bot.send_chat_action(chat_id=self.cfg.chat, action="typing",
                                                message_thread_id=topic_id(msg) or None)
                     await asyncio.sleep(4)
-            except TelegramError:
-                pass
+            except TelegramError as exc:
+                LOG.warning("Typing indicator failed (%s)", type(exc).__name__)
 
-        indicator = asyncio.create_task(progress())
+        indicator = alerts.background("progress", progress())
         try:
             await self.answer_question(msg, bot, actor, day, question)
         finally:
@@ -341,7 +341,7 @@ class PairBot:
                 await self.quota.notify(bot)
                 answer = "Дневная квота AI исчерпана. /quota покажет время обновления."
             except (httpx.HTTPError, InvalidAnswer) as exc:
-                LOG.warning("History request failed (%s)", type(exc).__name__)
+                LOG.warning("History request failed (%s)", type(exc).__name__, extra={"area": "history"})
                 answer = "Не удалось подготовить ответ по переписке. Попробуй ещё раз чуть позже."
         await msg.reply_text(answer, parse_mode="HTML", disable_web_page_preview=True)
 
@@ -360,7 +360,8 @@ class PairBot:
                 for uid, member in zip(cfg.people, members, strict=True)
             ):
                 return {}
-        except TelegramError:
+        except TelegramError as exc:
+            LOG.warning("Mute check failed (%s)", type(exc).__name__)
             return {}
         return {
             uid: previous[uid] if member.status == "restricted" else 0
@@ -383,6 +384,7 @@ class PairBot:
             else:
                 return MuteResult.MUTED
         except TelegramError as exc:
+            LOG.warning("Mute failed (%s)", type(exc).__name__)
             # A network timeout may follow a successful server-side restriction.
             if isinstance(exc, (BadRequest, Forbidden, RetryAfter)):
                 rejected = attempted.pop()
@@ -397,7 +399,8 @@ class PairBot:
                 else:
                     restored = original[uid] if is_our_mute(member, original[uid]) else 0
                 self.db.state_set(f"mute_{uid}", restored)
-            except TelegramError:
+            except TelegramError as exc:
+                LOG.warning("Mute rollback failed (%s)", type(exc).__name__)
                 unresolved = True
         return MuteResult.UNCERTAIN if unresolved else MuteResult.UNAVAILABLE
 
@@ -490,7 +493,8 @@ class PairBot:
                         if not focus:
                             self.reopen_pause(current, update.update_id)
                     self.db.state_set(f"mute_{person}", 0)
-                except TelegramError:
+                except TelegramError as exc:
+                    LOG.warning("Release failed (%s)", type(exc).__name__)
                     failed = True
             if failed:
                 await query.answer(
@@ -545,7 +549,8 @@ class PairBot:
                     return False
                 try:
                     member = await bot.get_chat_member(self.cfg.chat, uid)
-                except TelegramError:
+                except TelegramError as exc:
+                    LOG.warning("Mute verification failed (%s)", type(exc).__name__)
                     return False
                 if not can_speak(member) or not self.db.is_current(latest):
                     return False
@@ -733,11 +738,12 @@ class PairBot:
         self.db.remember_advice([advice_key(tip) for tip in advice if tip])
 
     async def error(self, update, context):
-        LOG.error("Telegram update failed (%s)", type(context.error).__name__)
+        area = "polling" if update is None else "error"
+        LOG.error("Telegram %s failed (%s)", area, type(context.error).__name__,
+                  extra={"area": area, "failure": context.error})
 
 
 def main():
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s %(message)s")
     # HTTP client request URLs can contain Telegram credentials.
     logging.getLogger("httpx").setLevel(logging.ERROR)
     logging.getLogger("telegram.ext.Updater").setLevel(logging.CRITICAL)
@@ -753,15 +759,15 @@ def main():
             await asyncio.sleep(60)
 
     async def start(app):
-        app.bot_data["focus"] = asyncio.create_task(handlers.focus.run(app.bot))
-        app.bot_data["prune"] = asyncio.create_task(prune_loop())
-        app.bot_data["quota"] = asyncio.create_task(handlers.quota.monitor(app.bot))
-        app.bot_data["diary"] = asyncio.create_task(handlers.diary.run(app.bot))
-        app.bot_data["horoscope"] = asyncio.create_task(handlers.horoscope.run(app.bot))
-        app.bot_data["semantic"] = asyncio.create_task(handlers.history.semantic.run(handlers.quota))
+        app.bot_data["focus"] = alerts.background("focus", handlers.focus.run(app.bot))
+        app.bot_data["prune"] = alerts.background("prune", prune_loop())
+        app.bot_data["quota"] = alerts.background("quota", handlers.quota.monitor(app.bot))
+        app.bot_data["diary"] = alerts.background("diary", handlers.diary.run(app.bot))
+        app.bot_data["horoscope"] = alerts.background("horoscope", handlers.horoscope.run(app.bot))
+        app.bot_data["semantic"] = alerts.background("semantic", handlers.history.semantic.run(handlers.quota))
         if cfg.speech_recognition:
             speech = SpeechWorker(db, handlers.ai, handlers.quota)
-            app.bot_data["speech"] = asyncio.create_task(speech.run(app.bot))
+            app.bot_data["speech"] = alerts.background("speech", speech.run(app.bot))
         try:
             await app.bot.set_my_commands(
                 [

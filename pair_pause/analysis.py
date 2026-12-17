@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 
 import httpx
@@ -8,6 +9,7 @@ import httpx
 from .config import mentioned_roles, participant_gender
 from .quota import DailyQuotaExceeded, QuotaBlocked, rejects_daily_quota, utc_day
 
+LOG = logging.getLogger(__name__)
 SCREEN = """За один проход проверь текущую реплику current. Формат JSON
 {"target":"none","cue":""}. Реши, нужна ли пауза именно из-за current. previous — предшествующие
 реплики за последние три минуты. Используй их только для определения адресата короткого
@@ -129,9 +131,11 @@ class AI:
                 if (not patient or attempt or isinstance(exc, DailyQuotaExceeded)
                         or exc.response.status_code not in (408, 429, 500, 502, 503, 504, 524)):
                     raise
-            except httpx.TransportError:
+                LOG.warning("Retrying Workers AI request (HTTP %d)", exc.response.status_code)
+            except httpx.TransportError as exc:
                 if not patient or attempt:
                     raise
+                LOG.warning("Retrying Workers AI request (%s)", type(exc).__name__)
             await asyncio.sleep(1)
 
     async def call(self, instruction, payload, limit, *, temperature=0.1):
@@ -248,6 +252,7 @@ class AI:
                 return read_advice(data, messages, previous)
             except InvalidAnswer:
                 if attempt:
+                    LOG.warning("Advice unavailable (InvalidAnswer)")
                     return None
                 payload["revision"] = (
                     "Скопируй короткую выдержку буквально из одного сообщения каждого писавшего "
