@@ -8,6 +8,8 @@ from datetime import datetime
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, ReplyParameters
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
+from .speech import speech_media
+
 LOG = logging.getLogger(__name__)
 KEYBOARD = InlineKeyboardMarkup([
     [InlineKeyboardButton("Я помню о тебе ❤️", callback_data="focus:remember")],
@@ -17,7 +19,7 @@ KEYBOARD = InlineKeyboardMarkup([
 MEDIA = ("photo", "animation", "video", "voice", "audio", "video_note", "sticker", "document")
 
 
-def payload(msg):
+def payload(msg, *, speech=False):
     """Only keep things we can send again after the source has disappeared."""
     data = {}
     if msg.text:
@@ -28,6 +30,8 @@ def payload(msg):
             if media:
                 data["kind"] = kind
                 data["file_id"] = (media[-1] if kind == "photo" else media).file_id
+                if speech and kind in ("voice", "video_note"):
+                    data["speech"] = speech_media(msg)
                 if getattr(msg, "has_media_spoiler", False):
                     data["has_spoiler"] = True
                 break
@@ -259,7 +263,7 @@ class Focus:
         mid = msg.message_id
         if not self.active() or mid <= self.memory.state("focus_command"):
             return False
-        data = payload(msg)
+        data = payload(msg, speech=self.cfg.speech_recognition)
         if data is None:
             return False
         async with self.lock:

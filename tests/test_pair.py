@@ -935,6 +935,53 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.send_voice.await_args.kwargs["voice"], "voice-id")
         self.assertIn("Второй", self.bot.send_voice.await_args.kwargs["caption"])
 
+    async def test_speech_after_focus_uses_visible_id_and_never_queues_erased_media(self):
+        self.cfg = replace(self.cfg, speech_recognition=True)
+        app = self.restart()
+        await app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
+        for mid, who, kind in [(2, 20, "video_note"), (3, 20, "voice"), (4, 30, "voice")]:
+            update = self.update(mid, who, None)
+            setattr(update.message, kind, NS(file_id=str(mid), duration=7))
+            await app.message(update, self.ctx)
+        self.assertFalse(self.mem.db.execute("SELECT id FROM speech").fetchall())
+        app.focus.clear_queue(1001, "B", "x")
+        app.focus.clear_queue(1001, "B", "y")
+        self.bot.send_message.return_value = NS(message_id=5000)
+        self.bot.send_video_note.return_value = NS(message_id=5001)
+        self.bot.send_voice.return_value = NS(message_id=5002)
+        with patch("pair_pause.bot.now", return_value=STAMP + 60):
+            await self.restart().focus.tick(self.bot)
+        jobs = self.mem.db.execute("SELECT * FROM speech ORDER BY id").fetchall()
+        self.assertEqual([(r["id"], r["kind"], r["actor"], r["stamp"]) for r in jobs],
+                         [(5001, "video_note", "A", STAMP), (5002, "voice", "A", STAMP)])
+        self.mem.finish_speech(jobs[0], "Возьми билет на поезд")
+        self.assertEqual(self.mem.history_hits(0, STAMP + 1, "билет"), [5001])
+        self.assertFalse(self.mem.window())
+
+    async def test_speech_live_pair_only_and_caption_edits(self):
+        self.cfg = replace(self.cfg, speech_recognition=True)
+        app = self.restart()
+        for mid, who, caption in [(1, 20, None), (2, 30, "Маршрут"), (3, 40, None),
+                                  (4, 20, "/help")]:
+            update = self.update(mid, who, None)
+            update.message.voice = NS(file_id=str(mid), duration=5)
+            update.message.caption = caption
+            await app.message(update, self.ctx)
+        jobs = self.mem.db.execute("SELECT * FROM speech ORDER BY id").fetchall()
+        self.assertEqual([r["id"] for r in jobs], [1, 2])
+        self.assertEqual([r["text"] for r in self.mem.window()], ["Маршрут"])
+        self.mem.finish_speech(jobs[1], "Пойдём в парк")
+        self.assertEqual(self.mem.history_rows(0, STAMP + 1)[0]["text"], "Маршрут\nПойдём в парк")
+        msg = self.update(2, 30, None).message
+        msg.voice = NS(file_id="2", duration=5)
+        msg.edit_date = msg.date
+        for caption in ("Прогулка", None):
+            msg.caption = caption
+            await app.message(NS(message=None, edited_message=msg, update_id=5), self.ctx)
+            self.assertEqual(self.mem.history_hits(0, STAMP + 1, "парк"), [2])
+        self.assertEqual(self.mem.history_rows(0, STAMP + 1)[0]["text"], "Пойдём в парк")
+        self.assertFalse(self.mem.history_hits(0, STAMP + 1, "Маршрут"))
+
     async def test_focus_deletion_refusal_and_timeout_do_not_lose_or_duplicate_text(self):
         await self.app.command(self.update(1, 20, "/focus 1 минуту"), self.ctx)
         refused = self.update(2, 20, "Останется в чате")

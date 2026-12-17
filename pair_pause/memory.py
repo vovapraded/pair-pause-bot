@@ -89,6 +89,18 @@ class Memory:
             CREATE TABLE IF NOT EXISTS personal_cues (
                 id INTEGER NOT NULL, kind TEXT NOT NULL, strong INTEGER NOT NULL, PRIMARY KEY(id,kind));
             CREATE TABLE IF NOT EXISTS bge_m3 (id INTEGER PRIMARY KEY, vec BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS speech (
+                id INTEGER PRIMARY KEY, actor TEXT NOT NULL, stamp INTEGER NOT NULL,
+                kind TEXT NOT NULL, identity TEXT NOT NULL, file_id TEXT, audio BLOB,
+                duration REAL NOT NULL, transcript TEXT, retry_at INTEGER DEFAULT 0,
+                attempts INTEGER DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS speech_pending ON speech(retry_at) WHERE transcript IS NULL;
+            CREATE VIEW IF NOT EXISTS searchable_history AS
+                SELECT h.*,s.kind AS speech_kind FROM history h
+                LEFT JOIN speech s ON s.id=h.id AND s.transcript!='';
+            CREATE TRIGGER IF NOT EXISTS history_delete_speech AFTER DELETE ON history BEGIN
+                DELETE FROM speech WHERE id=old.id;
+            END;
             CREATE TRIGGER IF NOT EXISTS history_edit_indexes AFTER UPDATE OF text ON history BEGIN
                 DELETE FROM personal_cues WHERE id=old.id;
                 DELETE FROM bge_m3 WHERE id=old.id;
@@ -169,6 +181,15 @@ class Memory:
         # Live edits can share a timestamp. An export only supersedes a strictly older version.
         condition = ">" if importing else ">="
         rows = list(rows)
+        # Caption edits (including clearing a caption) must retain the spoken part.
+        for i, row in enumerate(rows):
+            if row["edited_at"] is not None:
+                speech = self.db.execute(
+                    "SELECT transcript FROM speech WHERE id=? AND actor=? AND transcript!=''",
+                    (row["id"], row["actor"]),
+                ).fetchone()
+                if speech:
+                    rows[i] = {**row, "text": self.with_speech(row["text"], speech[0])}
         changed = self.db.executemany(
             f"""INSERT INTO history(id,actor,stamp,text,edited_at) SELECT :id,:actor,:stamp,:text,:edited_at
                 WHERE NOT EXISTS (SELECT 1 FROM translation_drafts WHERE id=:id)
@@ -188,12 +209,55 @@ class Memory:
         with self.db:
             return self._write_history(rows, importing=True)
 
+    @staticmethod
+    def with_speech(caption, transcript):
+        return "\n".join(filter(None, (caption, transcript)))
+
+    def queue_speech(self, mid, actor, stamp, media, *, audio=None, edited_at=None):
+        """Caller owns the transaction. A repeated export never replaces live work."""
+        current = self.db.execute("SELECT actor,stamp,edited_at FROM history WHERE id=?", (mid,)).fetchone()
+        if current and (current["actor"] != actor or current["stamp"] != stamp
+                        or (audio is None and (current["edited_at"] or 0) > (edited_at or 0))):
+            return False
+        if self.is_draft(mid):
+            return False
+        if edited_at is not None:
+            self.db.execute("DELETE FROM speech WHERE id=? AND identity!=?", (mid, media["identity"]))
+        return bool(self.db.execute(
+            """INSERT OR IGNORE INTO speech(id,actor,stamp,kind,identity,file_id,audio,duration)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (mid, actor, stamp, media["kind"], media["identity"], media.get("file_id"),
+             audio, media["duration"]),
+        ).rowcount)
+
+    def finish_speech(self, job, transcript):
+        # Keep a single searchable message and never feed ASR into the moderation window.
+        with self.db:
+            changed = self.db.execute(
+                """UPDATE speech SET transcript=?,audio=NULL,file_id=NULL,attempts=0,retry_at=0
+                   WHERE id=? AND identity=? AND transcript IS NULL""",
+                (transcript, job["id"], job["identity"]),
+            ).rowcount
+            if not changed or not transcript:
+                return
+            row = self.db.execute("SELECT * FROM history WHERE id=?", (job["id"],)).fetchone()
+            if not row:
+                self._write_history([dict(id=job["id"], actor=job["actor"], stamp=job["stamp"],
+                                          text=transcript, edited_at=None)])
+            elif row["actor"] == job["actor"] and row["stamp"] == job["stamp"]:
+                text = self.with_speech(row["text"], transcript)
+                self.db.execute("UPDATE history SET text=? WHERE id=?", (text, job["id"]))
+                index_signals(self.db, [{"id": job["id"], "text": text}])
+
     def finish_focus_message(self, source, visible, shift=0):
         """Publish the original words under the visible Telegram ID, outside moderation."""
         with self.db:
             row = self.db.execute(
-                "SELECT actor,stamp,body,card FROM focus_messages WHERE id=?", (source,)
+                "SELECT actor,stamp,body,card,payload FROM focus_messages WHERE id=?", (source,)
             ).fetchone()
+            media = json.loads(row["payload"]).get("speech")
+            if media:
+                self.queue_speech(visible, row["actor"], row["stamp"], media)
             if row["body"]:
                 self._write_history([
                     dict(id=visible, actor=row["actor"], stamp=row["stamp"], text=row["body"], edited_at=None)
@@ -210,8 +274,14 @@ class Memory:
             self.db.execute("DELETE FROM focus_replies WHERE source=?", (source,))
             self.db.execute("DELETE FROM focus_messages WHERE id=?", (source,))
 
-    def exclude_message(self, mid, actor, stamp, changed):
+    def exclude_message(self, mid, actor, stamp, changed, *, keep_speech=False):
         with self.db:
+            if not keep_speech:
+                self.db.execute(
+                    """DELETE FROM speech WHERE id=? AND actor=?
+                       AND NOT EXISTS (SELECT 1 FROM history WHERE id=? AND edited_at>?)""",
+                    (mid, actor, mid, changed),
+                )
             self._write_history([dict(id=mid, actor=actor, stamp=stamp, text="", edited_at=changed)])
             self.db.execute(
                 "DELETE FROM recent WHERE id=? AND actor=? AND COALESCE(edited_at,stamp)<=?",
@@ -222,7 +292,7 @@ class Memory:
         return [
             dict(row)
             for row in self.db.execute(
-                "SELECT * FROM history WHERE stamp>=? AND stamp<? AND text!='' ORDER BY stamp,id",
+                "SELECT * FROM searchable_history WHERE stamp>=? AND stamp<? AND text!='' ORDER BY stamp,id",
                 (start, end),
             )
         ]
@@ -248,7 +318,7 @@ class Memory:
 
     def history_context(self, mid, start, end, radius=6):
         anchor = self.db.execute(
-            "SELECT * FROM history WHERE id=? AND stamp>=? AND stamp<? AND text!=''", (mid, start, end)
+            "SELECT * FROM searchable_history WHERE id=? AND stamp>=? AND stamp<? AND text!=''", (mid, start, end)
         ).fetchone()
         if not anchor:
             return []
@@ -257,7 +327,7 @@ class Memory:
         groups = []
         for op, order in (("<", "DESC"), (">", "ASC")):
             rows = self.db.execute(
-                f"""SELECT * FROM history WHERE (stamp,id){op}(?,?) AND stamp>=? AND stamp<? AND text!=''
+                f"""SELECT * FROM searchable_history WHERE (stamp,id){op}(?,?) AND stamp>=? AND stamp<? AND text!=''
                     ORDER BY stamp {order},id {order} LIMIT ?""",
                 (stamp, mid, *bounds, radius),
             )
@@ -396,6 +466,7 @@ def ai_rows(messages, zone, *, length=550):
             "actor": m["actor"],
             "time": datetime.fromtimestamp(m["stamp"], zone).isoformat(timespec="minutes"),
             "text": m["text"][:length],
+            **({"speech_kind": m["speech_kind"]} if m.get("speech_kind") else {}),
             **(
                 {"edited_at": datetime.fromtimestamp(m["edited_at"], zone).isoformat(timespec="minutes")}
                 if m.get("edited_at")

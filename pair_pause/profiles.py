@@ -48,7 +48,7 @@ def memories(db, start, end, target, *, plans=False):
     """Balance people and kinds, retaining earlier wishes alongside later updates."""
     groups = defaultdict(list)
     for row in db.execute(
-        """SELECT h.*,c.kind,c.strong FROM personal_cues c JOIN history h ON h.id=c.id
+        """SELECT h.*,c.kind,c.strong FROM personal_cues c JOIN searchable_history h ON h.id=c.id
            WHERE h.stamp>=? AND h.stamp<? ORDER BY h.stamp DESC,h.id DESC""", (start, end)
     ):
         if target in ("A", "B") and row["actor"] != target:

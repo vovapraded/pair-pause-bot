@@ -32,6 +32,7 @@ from .history import History
 from .horoscope import Horoscope
 from .memory import Memory, Moderation, ai_rows
 from .quota import DailyQuotaExceeded, Quota, utc_day
+from .speech import SpeechWorker, speech_media
 
 LOG = logging.getLogger(__name__)
 FEEDBACK = InlineKeyboardMarkup(
@@ -143,6 +144,9 @@ class PairBot:
         arg = parts[1].strip() if len(parts) == 2 else ""
         if cmd in ("/help", "/start"):
             answer = HELP
+            if self.cfg.speech_recognition:
+                answer += ("\nЗвук голосовых и кружков распознаёт Cloudflare Whisper. "
+                           "Сохраняю расшифровки для поиска и итогов. В них возможны ошибки.")
         elif cmd == "/automute":
             async with self.pause_lock:
                 mode = MODERATION_ARGS.get(arg.casefold())
@@ -583,9 +587,14 @@ class PairBot:
             return
         if not edited and not directed and await self.focus.capture(msg, actor, topic_id(msg)):
             return
-        if directed or not body or body.startswith("/"):
+        excluded = directed or (body or "").startswith("/")
+        media = speech_media(msg) if self.cfg.speech_recognition and not excluded else None
+        if media:
+            with self.db.db:
+                self.db.queue_speech(msg.message_id, actor, stamp, media, edited_at=changed)
+        if excluded or not body:
             if edited:
-                self.db.exclude_message(msg.message_id, actor, stamp, changed)
+                self.db.exclude_message(msg.message_id, actor, stamp, changed, keep_speech=bool(media))
             elif directed:
                 job = self.history_reply(msg, context.bot, actor, question=address[2].strip())
                 if dispatch:
@@ -713,6 +722,9 @@ def main():
         app.bot_data["diary"] = asyncio.create_task(handlers.diary.run(app.bot))
         app.bot_data["horoscope"] = asyncio.create_task(handlers.horoscope.run(app.bot))
         app.bot_data["semantic"] = asyncio.create_task(handlers.history.semantic.run(handlers.quota))
+        if cfg.speech_recognition:
+            speech = SpeechWorker(db, handlers.ai, handlers.quota)
+            app.bot_data["speech"] = asyncio.create_task(speech.run(app.bot))
         try:
             await app.bot.set_my_commands(
                 [
@@ -736,7 +748,7 @@ def main():
             LOG.warning("Command menu unavailable (%s)", type(exc).__name__)
 
     async def stop(app):
-        keys = ("prune", "quota", "horoscope", "diary", "semantic", "focus")
+        keys = ("prune", "quota", "horoscope", "diary", "semantic", "focus", "speech")
         tasks = [app.bot_data[k] for k in keys if k in app.bot_data]
         for task in tasks:
             task.cancel()
