@@ -12,6 +12,9 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from .speech import speech_media
 
 LOG = logging.getLogger(__name__)
+# Both deadline and pause_until are NOT NULL. Sort after every real timestamp,
+# but never format this SQLite INTEGER as a date or schedule a timer for it.
+NO_DEADLINE = (1 << 63) - 1
 KEYBOARD = InlineKeyboardMarkup([
     [InlineKeyboardButton("Я помню о тебе ❤️", callback_data="focus:remember")],
     [InlineKeyboardButton("Стереть всё", callback_data="focus:clear")],
@@ -79,14 +82,18 @@ class Focus:
         if finished:
             text = "🎯 Фокус завершён досрочно." if early else "🎯 Фокус завершён."
         else:
-            end = datetime.fromtimestamp(deadline, self.cfg.zone)
+            if deadline == NO_DEADLINE:
+                title = "Фокус без таймера"
+            else:
+                end = datetime.fromtimestamp(deadline, self.cfg.zone)
+                title = f"Фокус до {end:%H:%M (%d.%m.%Y)}"
             counts = dict(self.db.execute(
                 "SELECT actor,COUNT(*) FROM focus_messages WHERE card=? GROUP BY actor", (card,)
             ))
             text = (
-                f"🎯 Фокус до {end:%H:%M (%d.%m.%Y)}\n\n"
+                f"🎯 {title}\n\n"
                 "Пишите друг другу. Я сразу удалю текст и медиа, а после фокуса верну их в чат. "
-                "Уведомление может успеть прийти. Завершить фокус раньше может каждый.\n\n"
+                "Уведомление может успеть прийти. Завершить фокус для обоих может каждый.\n\n"
                 "📬 В очереди\n"
                 f"{self.cfg.names[0]} — {counts.get('A', 0)}\n"
                 f"{self.cfg.names[1]} — {counts.get('B', 0)}\n"
@@ -135,7 +142,7 @@ class Focus:
             if not group_admin and not getattr(me, "can_delete_messages", False):
                 await msg.reply_text("Для фокуса мне нужно право администратора «Удаление сообщений».")
                 return
-            deadline = self.now() + seconds
+            deadline = NO_DEADLINE if seconds is None else self.now() + seconds
             text, keyboard = self.card_view(deadline)
             card = await msg.reply_text(text, reply_markup=keyboard)
             with self.db:
@@ -215,11 +222,12 @@ class Focus:
             return "Твоя очередь очищена. Проверь чат, удаление некоторых оригиналов не подтверждено.", True
         return "Твоя очередь очищена. Фокус продолжается.", False
 
-    def end_early(self, card, stamp, update_id):
+    def end_manually(self, card, stamp, update_id):
         # The same worker handles the final edit and delivery for both ways to end focus.
         with self.db:
             changed = self.db.execute(
-                "UPDATE focus_cards SET deadline=?,early=1 WHERE id=?", (stamp, card)
+                "UPDATE focus_cards SET early=(deadline<>?), deadline=? WHERE id=?",
+                (NO_DEADLINE, stamp, card),
             ).rowcount
             if changed:
                 self.memory.set_states(pause_until=stamp, release_update=update_id, pause_message=0)
@@ -495,17 +503,20 @@ class Focus:
                 break
             await self.persist_delivery(self.memory.finish_focus_message, row["id"], visible, shift)
 
+    def next_delay(self):
+        due = self.db.execute("""
+            SELECT MIN(t) FROM (
+                SELECT deadline AS t FROM focus_cards WHERE closed=0 AND deadline<>? UNION ALL
+                SELECT retry_at FROM focus_messages WHERE retry_at>0
+            )""", (NO_DEADLINE,)).fetchone()[0]
+        return max(1, due - self.now()) if due else None
+
     async def run(self, bot):
         while True:
             self.wake.clear()
             try:
                 await self.tick(bot)
-                due = self.db.execute("""
-                    SELECT MIN(t) FROM (
-                        SELECT deadline AS t FROM focus_cards WHERE closed=0 UNION ALL
-                        SELECT retry_at FROM focus_messages WHERE retry_at>0
-                    )""").fetchone()[0]
-                delay = max(1, due - self.now()) if due else None
+                delay = self.next_delay()
             except (TelegramError, sqlite3.OperationalError) as exc:
                 LOG.warning("Focus update delayed (%s)", type(exc).__name__)
                 delay = retry_delay(exc)

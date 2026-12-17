@@ -625,6 +625,63 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(memory.db.close)
         return PairBot(self.cfg, memory, self.ai)
 
+    async def test_focus_without_timer_waits_for_manual_exit_even_after_restart(self):
+        command = self.update(1, 20, "/focus")
+        await self.app.command(command, self.ctx)
+        reply = command.message.reply_text.await_args
+        self.assertIn("Фокус без таймера", reply.args[0])
+        self.assertEqual(reply.kwargs["reply_markup"].inline_keyboard[-1][0].callback_data, "pause:release")
+        self.assertIsNone(self.app.focus.next_delay())
+        delayed = self.update(2, 20, "На потом")
+        delayed.message.delete.side_effect = TimedOut()
+        await self.app.message(delayed, self.ctx)
+        self.assertEqual(self.app.focus.next_delay(), 10)
+
+        later = STAMP + 367 * 86400
+        with patch("pair_pause.bot.now", return_value=later):
+            restarted = self.restart()
+            await restarted.focus.tick(self.bot)
+            self.bot.delete_message.assert_awaited_once_with(self.cfg.chat, 2)
+            self.assertIsNone(restarted.focus.next_delay())
+            await restarted.command(self.update(3, 30, "/focus 1 минуту"), self.ctx)
+            self.assertEqual(restarted.focus.active(), 1001)
+            message = self.update(4, 30, "И ещё")
+            message.message.date = datetime.fromtimestamp(later, UTC)
+            await restarted.message(message, self.ctx)
+            message.message.delete.assert_awaited_once()
+            await restarted.focus.tick(self.bot)
+            active = self.bot.edit_message_text.await_args.kwargs["text"]
+            self.assertIn("Фокус без таймера", active)
+            self.assertIn("Первый — 1\nВторой — 1", active)
+            self.bot.send_message.assert_not_awaited()
+            self.ai.screen.assert_not_awaited()
+
+            self.bot.send_message.side_effect = [NS(message_id=2001), NS(message_id=2002)]
+            await restarted.release(self.release_button(30, 5, 1001), self.ctx)
+            await self.restart().focus.tick(self.bot)
+            await restarted.focus.tick(self.bot)
+            self.assertIsNone(restarted.focus.active())
+            self.assertEqual(self.bot.edit_message_text.await_args.kwargs["text"], "🎯 Фокус завершён.")
+            sent = [call.kwargs["text"].splitlines()[-1] for call in self.bot.send_message.await_args_list]
+            self.assertEqual(sent, ["На потом", "И ещё"])
+            await restarted.command(self.update(6, 20, "/focus 1 минуту"), self.ctx)
+            self.assertEqual(restarted.focus.next_delay(), 60)
+
+    async def test_repeated_focus_keeps_the_original_announcement_and_queue(self):
+        await self.app.command(self.update(1, 30, "/focus@test_pair_bot  "), self.ctx)
+        await self.app.message(self.update(2, 20, "Вернусь позже"), self.ctx)
+        repeat = self.update(3, 20, "/focus")
+        await self.app.command(repeat, self.ctx)
+        notice = repeat.message.reply_text.await_args
+        self.assertIn("уже идёт пауза", notice.args[0])
+        self.assertNotIn("reply_markup", notice.kwargs)
+        self.assertEqual(self.app.focus.active(), 1001)
+        await self.app.focus.tick(self.bot)
+        self.assertIn("Первый — 1", self.bot.edit_message_text.await_args.kwargs["text"])
+        self.bot.send_message.assert_not_awaited()
+        await self.app.release(self.release_button(20, 4, 1003), self.ctx)
+        self.assertEqual(self.app.focus.active(), 1001)
+
     async def test_focus_either_can_end_after_restart_and_stale_buttons_are_ignored(self):
         for mid, arg, seconds, clicker in ((1, "2 часа", 7200, 20), (5, "30 минут", 1800, 30)):
             command = self.update(mid, 20, f"/focus@test_pair_bot {arg}")
@@ -1186,12 +1243,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             msg = self.update(1, who, "/focus 2 часа", chat)
             await self.app.command(msg, self.ctx)
             msg.message.reply_text.assert_not_awaited()
-        invalid = self.update(2, 20, "/focus")
+        invalid = self.update(2, 20, "/focus 0 минут")
         await self.app.command(invalid, self.ctx)
         self.assertIn("/focus 30 минут", invalid.message.reply_text.await_args.args[0])
         self.bot.get_chat_member.assert_not_awaited()
         self.members[99].can_delete_messages = False
-        msg = self.update(3, 20, "/focus 2 часа")
+        msg = self.update(3, 20, "/focus")
         await self.app.command(msg, self.ctx)
         self.bot.restrict_chat_member.assert_not_awaited()
         self.assertIn("Удаление сообщений", msg.message.reply_text.await_args.args[0])

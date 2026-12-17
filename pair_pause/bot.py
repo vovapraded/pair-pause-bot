@@ -58,7 +58,7 @@ MODERATION_ARGS = {
 }
 HELP = """Я помогаю взять паузу в споре.
 /automute — выбрать реакцию на агрессию. Можно оставить советы без мута или совсем отключить проверку.
-/focus 30 минут или /focus 2 часа — я верну ваши сообщения в чат после фокуса. «Стереть всё» очищает только твою очередь. Выйти может каждый.
+/focus — без таймера, /focus 30 минут или /focus 2 часа — на время. Выйти может каждый. После фокуса я верну сообщения в чат. «Стереть всё» очищает только твою очередь.
 /horoscope — время тихого гороскопа для двоих. Изменить его можно через /horoscope 09:30.
 /checkin — время вечернего опроса. Изменить: /checkin 22:45.
 /diary — запись за сегодня. Для просмотра и правки другого дня: /diary ДД.ММ.ГГГГ.
@@ -160,10 +160,11 @@ class PairBot:
             await msg.reply_text(text, reply_markup=keyboard)
             return
         elif cmd == "/focus":
-            seconds = focus_seconds(arg)
-            if not seconds:
+            seconds = focus_seconds(arg) if arg else None
+            if seconds == 0:
                 await msg.reply_text(
-                    "Укажи длительность целым числом минут или часов, от 1 минуты до 366 дней. "
+                    "Для фокуса без таймера отправь /focus. "
+                    "Для таймера укажи целое число минут или часов, от 1 минуты до 366 дней. "
                     "Например, /focus 2 часа или /focus 30 минут."
                 )
                 return
@@ -475,7 +476,7 @@ class PairBot:
                 await query.answer("Эта пауза уже закончилась.")
                 return
             focus = self.db.state("pause_is_focus")
-            if focus and self.focus.end_early(msg.message_id, current, update.update_id):
+            if focus and self.focus.end_manually(msg.message_id, current, update.update_id):
                 await query.answer("Фокус завершён.")
                 return
             # A focus started on an older release may still hold real Telegram restrictions.
@@ -773,7 +774,7 @@ def main():
                 [
                     ("help", "Как работает бот"),
                     ("automute", "Реакция на агрессию — мут, советы или отключение"),
-                    ("focus", "Отложить сообщения до конца фокуса"),
+                    ("focus", "Отложить сообщения без таймера или на время"),
                     ("horoscope", "Время ежедневного гороскопа для двоих"),
                     ("translate", "Сказать следующую фразу нежнее"),
                     ("summary", "Итоги дня по переписке"),
