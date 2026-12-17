@@ -149,6 +149,26 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("previous_queries", self.ai.call.await_args_list[1].args[1])
         self.assertIn("proposed", self.ai.call.await_args_list[-1].args[1])
 
+    async def test_summary_of_one_dispute_uses_the_specific_exchange_and_verifies_it(self):
+        self.db.import_history([
+            row(1, START, "Нашла билеты за 12 000 рублей."),
+            row(2, START + 10, "Дорого, я рассчитывал на восемь."),
+            row(3, START + 20, "Тогда не покупаем."),
+            row(4, START + 90000, "Билеты в кино покупаем пополам?"),
+            *(row(i, START + 10000 + i, "Разговор о погоде") for i in range(5, 105)),
+        ])
+        point = {"points": [{"text": "Решили не покупать.", "id": 3, "quote": "не покупаем"}]}
+        self.ai.call.side_effect = [
+            {"mode": "relationship", "queries": ["билеты", "12 000"]}, {"ids": [1]}, point, point,
+        ]
+        result = await self.history.ask("Пришли саммари конфликта про билеты за 12к", DAY, "B")
+        passages = self.ai.call.await_args_list[1].args[1]["passages"]
+        self.assertEqual({p["id"] for p in passages}, {1, 4})
+        review = self.ai.call.await_args.args[1]
+        self.assertEqual([m["id"] for m in review["messages"]], [1, 2, 3])
+        self.assertEqual(review["proposed"], point["points"])
+        self.assertIn("1234567890/3", result)
+
     async def test_empty_model_object_triggers_a_second_search_that_can_succeed(self):
         self.db.import_history([row(i, START + i, "На пробежке") for i in range(1, 120)])
         self.db.add_message(150, "B", START + 150, "Тайник за комодом.", START + 150)

@@ -64,6 +64,94 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Любит горы", result)
         self.assertIn("Общая идея", result)
 
+    async def test_question_about_fear_is_not_a_list_of_wishes(self):
+        self.add(1, "Иногда боюсь просить о помощи.")
+        self.add(2, "Скажи, что тебе нужно.", 10, "B")
+        self.ai.call.side_effect = [
+            {"mode": "preferences", "target": "A"},
+            {"points": [{"text": "Речь шла о просьбе о помощи.", "id": 1, "quote": "боюсь просить"}],
+             "inference": "Возможно, это зависит от ситуации."},
+        ]
+        result = await self.history.ask("Как считаешь, Солнце боится говорить о своих желаниях?", DAY, "B")
+        payload = self.ai.call.await_args.args[1]
+        self.assertEqual(payload["mode"], "relationship")
+        self.assertEqual({row["actor"] for row in payload["messages"]}, {"A", "B"})
+        self.assertTrue(result.startswith("<b>Предположение</b>"))
+        self.assertIn("123456/1", result)
+
+    async def test_joke_uses_names_without_search_and_preserves_dialogue(self):
+        self.add(1, "Личное сообщение")
+        self.ai.call.return_value = {"answer": "— <Солнце>?\n— Луна!"}
+        result = await self.history.ask("Расскажи анекдот про наши отношения", DAY, "A")
+        self.ai.call.assert_awaited_once()
+        payload = self.ai.call.await_args.args[1]
+        self.assertEqual(payload["names"], {"A": "Солнце", "B": "Луна"})
+        self.assertNotIn("messages", payload)
+        self.assertEqual(result, "— &lt;Солнце&gt;?\n— Луна!")
+
+    async def test_joint_ideas_use_both_peoples_interests(self):
+        self.add(1, "Обожаю театр.")
+        self.add(2, "Люблю гулять.", 10000, "B")
+        self.ai.call.side_effect = [
+            {"mode": "chat", "target": "B"},
+            {"points": [{"text": "Луна любит прогулки.", "id": 2, "quote": "Люблю гулять"}],
+             "advice": [{"idea": "Прогулка до театра", "why": "Луна любит гулять."},
+                        {"idea": "Театр теней", "why": "Солнце любит театр."}]},
+        ]
+        result = await self.history.ask("Предложи идеи, чем нам заняться", DAY, "A")
+        payload = self.ai.call.await_args.args[1]
+        self.assertEqual(payload["mode"], "recommend")
+        self.assertEqual({row["actor"] for row in payload["messages"]}, {"A", "B"})
+        self.assertIn("1. Прогулка до театра — Луна любит гулять.\n2. Театр теней", result)
+
+    async def test_conflict_advice_stays_within_the_local_day_and_includes_both_sides(self):
+        self.add(1, "Вчера поссорились из-за отпуска", 9 * 86400 - 1)
+        self.add(2, "Ты опять задержался.", 9 * 86400)
+        self.add(3, "Автобус не пришёл.", 9 * 86400 + 10, "B")
+        self.add(4, "Мечтаю о поездке", 10 * 86400)
+        self.ai.call.side_effect = [
+            {"mode": "recommend", "target": "A"},
+            {"points": [{"text": "Солнце чувствует себя забытым.", "id": 2, "quote": "задержался"}],
+             "advice": ["Договоритесь о коротком сообщении.", "Назначьте запасное время."],
+             "phrase": "Мне важно <знать>, когда тебя ждать.", "inference": "Это из-за отпуска."},
+        ]
+        result = await self.history.ask("Дай совет по сегодняшнему конфликту", DAY, "A")
+        payload = self.ai.call.await_args.args[1]
+        self.assertEqual(payload["mode"], "advice")
+        self.assertEqual((payload["reader"], payload["partner"]), ("Солнце", "Луна"))
+        self.assertEqual([row["id"] for row in payload["messages"]], [2, 3])
+        self.assertIn("123456/2", result)
+        self.assertNotIn("чувствует себя забытым", result)
+        self.assertIn("коротком сообщении", result)
+        self.assertIn("Мне важно &lt;знать&gt;", result)
+        self.assertNotIn("из-за отпуска", result)
+        self.assertNotIn("из 2 сообщений", result)
+
+    async def test_resolution_retrieves_the_exchange_instead_of_unrelated_wishes(self):
+        self.add(1, "Делим расходы поровну?")
+        self.add(2, "А можно пропорционально доходам?", 10, "B")
+        for i in range(3, 110):
+            self.add(i, "Давно мечтаю о лодке.", 10000 + i)
+        self.ai.call.side_effect = [
+            {"mode": "relationship", "queries": ["расходы", "доходы"]},
+            {"points": [{"text": "Есть идея делить поровну.", "id": 1, "quote": "поровну"}],
+             "advice": "Сравните оба варианта на примере одной покупки."},
+        ]
+        result = await self.history.ask("Предложи способы решения нашего конфликта о тратах", DAY, "B")
+        payload = self.ai.call.await_args.args[1]
+        self.assertEqual(payload["mode"], "advice")
+        self.assertEqual([row["id"] for row in payload["messages"]], [1, 2])
+        self.assertIn("оба варианта", result)
+
+    async def test_no_conflict_evidence_allows_only_general_advice(self):
+        self.ai.call.side_effect = [
+            {"mode": "advice"},
+            {"points": [], "inference": "Это из-за денег", "advice": "Сначала уточните предмет спора."},
+        ]
+        result = await self.history.ask("Дай совет по нашему конфликту", DAY, "B")
+        self.assertIn("Общая идея", result)
+        self.assertNotIn("из-за денег", result)
+
     async def test_call_time_uses_every_message_deduplicates_and_excludes_proposals(self):
         for i in range(300):
             self.add(i + 1, "Давай созвонимся в 18:00?", i)
