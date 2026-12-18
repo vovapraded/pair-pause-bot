@@ -36,6 +36,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.ai.call.return_value = {"answer": "Можно обсудить <границы> & согласие."}
         result = await self.history.ask("Расскажи про секс", DAY, "B")
         self.assertIn("&lt;границы&gt; &amp;", result)
+        self.assertNotIn("анекдот", self.ai.call.await_args.args[0].casefold())
         self.assertNotIn("messages", self.ai.call.await_args.args[1])
         self.ai.call.side_effect = [{"mode": "chat"}, {"answer": "Продолжение"}]
         result = await self.history.ask("А подробнее?", DAY, "B", previous="Уточните границы")
@@ -371,6 +372,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.ai.call.return_value = {"answer": "— <Солнце>?\n— Луна!"}
         result = await self.history.ask("Расскажи анекдот про наши отношения", DAY, "A")
         self.ai.call.assert_awaited_once()
+        self.assertIn("анекдот", self.ai.call.await_args.args[0].casefold())
         payload = self.ai.call.await_args.args[1]
         self.assertEqual(payload["names"], {"A": "Солнце", "B": "Луна"})
         self.assertNotIn("messages", payload)

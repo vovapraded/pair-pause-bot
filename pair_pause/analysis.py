@@ -188,7 +188,7 @@ class AI:
                     system += f"\n{role} ({name}) — {gender} род."
                     if role == payload.get("asked_by"):
                         example = "ты хотел" if gender == "мужской" else "ты хотела"
-                        system += f" К читателю обращайся в этом роде («{example}»). Цитаты сохраняй дословно."
+                        system += f" При обращении к автору запроса используй этот род («{example}»). Цитаты сохраняй дословно."
         if mentions:
             people = {
                 role: {"name": name, "username": mentions[role]}

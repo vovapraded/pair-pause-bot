@@ -11,7 +11,7 @@ import httpx
 
 from pair_pause.analysis import AI
 from pair_pause.config import Config, mentioned_roles, participant_references
-from pair_pause.history import NO_PREFERENCE, PREFERENCES, History
+from pair_pause.history import GREETING, NO_PREFERENCE, PREFERENCES, History
 from pair_pause.memory import Memory
 
 ENV = {
@@ -60,6 +60,62 @@ class ParticipantTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(participant_references(cfg, form), {"B": form})
         self.assertEqual(participant_references(cfg, "котики, котикам, @котик, сверхкотик"), {})
         self.assertEqual(participant_references(self.cfg, "Котику и Солнышку"), {})
+
+    async def test_greetings_skip_search_recent_messages_and_joke_instructions(self):
+        cfg = replace(self.cfg, names=("Солнышко", "Котик"))
+        self.db.add_message(1, "A", 100, "Вечером играю на тромбоне", 100)
+        client = AsyncMock()
+        client.post.return_value = httpx.Response(
+            200, json={"choices": [{"message": {"content": '{"answer":"Ура!"}'}}]},
+            request=httpx.Request("POST", "https://test.local"),
+        )
+        history = History(cfg, self.db, AI(client, cfg))
+        today = date.today()
+        for question, references in (
+            ("пожелай доброй ночи солнышку красиво", {"A": "солнышку"}),
+            ("Пожелай доброй ночи красиво!", {}),
+            ("Поздравь @season_one с победой", {"A": "@season_one"}),
+            ("Придумай тёплое пожелание Котику", {"B": "Котику"}),
+        ):
+            with self.subTest(question=question):
+                client.reset_mock()
+                self.assertEqual(await history.ask(question, today, "B"), "Ура!")
+                client.post.assert_awaited_once()
+                system, user = client.post.await_args.kwargs["json"]["messages"]
+                self.assertNotIn("анекдот", system["content"].casefold())
+                self.assertNotIn("видеосвяз", system["content"].casefold())
+                payload = json.loads(user["content"])
+                self.assertEqual(payload.get("references", {}), references)
+                self.assertEqual(payload["asked_by"], "B")
+                self.assertEqual(payload["question"], question)
+                allowed = {"question", "today", "asked_by", "names", "references", "participants"}
+                self.assertLessEqual(set(payload), allowed)
+
+    async def test_planned_greeting_to_a_participant_does_not_turn_into_a_lookup(self):
+        self.db.add_message(1, "A", 100, "Хочу научиться рисовать", 100)
+        self.ai.call.side_effect = [{"mode": "greeting"}, {"answer": "С добрым утром!"}]
+        answer = await self.history.ask("Хочу красиво поздравить @season_one, поможешь?", date.today(), "B")
+        self.assertEqual(answer, "С добрым утром!")
+        self.assertEqual(self.ai.call.await_args.args[0], GREETING)
+        for call in self.ai.call.await_args_list:
+            self.assertNotIn("messages", call.args[1])
+
+    async def test_greeting_in_reply_uses_only_the_selected_message(self):
+        self.db.add_message(1, "A", 100, "Завтра финал", 100)
+        self.db.add_message(2, "B", 101, "Привезли шкаф", 101)
+        self.ai.call.return_value = {"answer": "Удачи в финале!"}
+        await self.history.ask("Пожелай удачи @season_one", date.today(), "B", reply_id=1)
+        self.ai.call.assert_awaited_once()
+        payload = self.ai.call.await_args.args[1]
+        self.assertEqual(payload["reply_to"]["text"], "Завтра финал")
+        self.assertNotIn("шкаф", str(payload))
+
+    async def test_question_about_past_greetings_still_looks_up_messages(self):
+        self.db.add_message(1, "A", 100, "Ни пуха ни пера!", 100)
+        point = {"points": [{"text": "Пожелали удачи.", "id": 1, "quote": "Ни пуха ни пера!"}]}
+        self.ai.call.side_effect = [{"mode": "chat", "queries": ["пуха"]}, point, point]
+        answer = await self.history.ask("Как Лето пожелало мне удачи?", date.today(), "B")
+        self.assertIn("Пожелали удачи", answer)
 
     async def test_personal_preferences_override_chat_and_wrong_target(self):
         cfg = replace(self.cfg, names=("Солнышко", "Котик"), chat=-1001234567)
