@@ -3,7 +3,8 @@ import logging
 from . import alerts
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s %(message)s")
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s.%(funcName)s:%(lineno)d %(message)s")
+    logging.getLogger("pair_pause.history").setLevel(logging.INFO)
     alerts.install()
     try:
         from .bot import main

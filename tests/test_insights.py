@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from pair_pause.analysis import InvalidAnswer
 from pair_pause.dialogue import archive_id
 from pair_pause.history import ALL_TIME, History
 from pair_pause.memory import Memory
@@ -89,6 +90,101 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.ai.call.assert_awaited_once()
         self.assertIn("велосипеде", answer)
         self.assertNotIn("лыжи", answer)
+
+    async def test_self_gift_can_use_a_short_reference_to_a_large_archive_id(self):
+        self.cfg.names = ("Солнышко", "Котик")
+        self.add(1, "Хочу себе скейтборд")
+        self.add(archive_id(3, 1), "Хочу себе телескоп <Марс>!", 10, "B")
+        self.ai.call.return_value = {"advice": [
+            {"ref": "m1", "idea": "Телескоп", "why": "Для наблюдений за Луной."},
+            {"ref": "m1", "idea": "Карта неба", "why": "Поможет найти планеты."},
+        ]}
+        answer = await self.history.ask("что подарить себе на нг", DAY, "B")
+        self.ai.call.assert_awaited_once()
+        message, = self.ai.call.await_args.args[1]["messages"]
+        self.assertEqual(message["ref"], "m1")
+        self.assertEqual(message["actor"], "B")
+        self.assertIn("Карта неба", answer)
+        self.assertEqual(answer.count("«Хочу себе телескоп &lt;Марс&gt;!»"), 1)
+        self.assertIn("архив 3", answer)
+        self.assertNotIn("скейтборд", answer)
+        self.assertNotIn("t.me", answer)
+
+    async def test_invalid_gift_response_uses_wishes_outside_the_sample(self):
+        self.cfg.names = ("Солнышко", "Котик")
+        self.history.candidates = AsyncMock(return_value=[])
+        for i in range(1, 120):
+            body = "Давно хочу себе телескоп" if i == 42 else "Очень хочу подарить подарок"
+            self.add(i, body, i, "B")
+        self.add(120, "Мечтаю о поездке", 120, "A")
+        self.add(121, "Хочу себе мольберт", 121, "B")
+        self.add(122, "Уже купил мольберт", 122, "B")
+        self.add(123, "[Переслано] Хочу себе ролики", 123, "B")
+        self.ai.call.side_effect = InvalidAnswer("private model output")
+        with self.assertLogs("pair_pause.history", level="INFO") as logs:
+            answer = await self.history.ask("что подарить себе на нг", DAY, "B")
+        self.assertEqual(self.ai.call.await_count, 2)
+        self.assertIn(42, [r["id"] for r in self.ai.call.await_args.args[1]["messages"]])
+        self.assertEqual([r.levelname for r in logs.records], ["INFO", "WARNING"])
+        self.assertIn("attempt=2", logs.output[-1])
+        self.assertIn("reason=unclassified", logs.output[-1])
+        self.assertIn("fallback=wishes", logs.output[-1])
+        for secret in ("private model output", "телескоп", "подарить", "ролики"):
+            self.assertNotIn(secret, " ".join(logs.output))
+        self.assertIn("«Давно хочу себе телескоп»", answer)
+        self.assertIn("123456/42", answer)
+        for text in ("поездке", "мольберт", "ролики", "без привязки"):
+            self.assertNotIn(text, answer)
+
+    async def test_gift_retry_logs_only_the_reason_and_accepts_a_verified_revision(self):
+        self.add(archive_id(2, 1024), "Мечтаю о телескопе")
+        self.add(2, "Хочу лыжи", 1, "B")
+        valid = {"ref": "m1", "idea": "Телескоп", "why": "Увидишь кратеры."}
+        self.ai.call.side_effect = [
+            {"advice": [valid, {"ref": "private-ref", "idea": "Лыжи", "why": "Снег."}]},
+            {"advice": [valid]},
+        ]
+        with self.assertLogs("pair_pause.history", level="INFO") as logs:
+            answer = await self.history.ask("что подарить себе на нг", DAY, "A")
+        self.assertIn("Увидишь кратеры.", answer)
+        self.assertNotIn("Лыжи", answer)
+        self.assertEqual([r.levelname for r in logs.records], ["INFO", "INFO"])
+        for detail in ("stage=recommend", "step=evidence", "reason=unknown_gift_reference", "attempt=1"):
+            self.assertIn(detail, logs.output[0])
+        self.assertIn("recovered", logs.output[1])
+        self.assertIn("attempt=2", logs.output[1])
+        for secret in ("private-ref", "телескоп", "кратеры", "подарить", str(archive_id(2, 1024))):
+            self.assertNotIn(secret, " ".join(logs.output))
+
+    async def test_gift_fallback_rereads_changes_and_stays_within_the_period(self):
+        self.add(1, "Хочу себе велосипед")
+        self.add(2, "Хочу себе телескоп", 86400)
+        self.add(3, "Мечтаю о поездке", 86401, "B")
+
+        def respond(instruction, payload, limit):
+            if "messages" not in payload:
+                return {"mode": "recommend", "start": "2026-12-02"}
+            self.add(4, "Уже купил телескоп", 86402)
+            raise httpx.ReadTimeout("timeout")
+
+        self.ai.call.side_effect = respond
+        answer = await self.history.ask("Что подарить себе по сообщениям со 2 декабря?", DAY, "A")
+        self.assertIn("без привязки", answer)
+        for word in ("велосипед", "телескоп", "поездке"):
+            self.assertNotIn(word, answer)
+
+    async def test_gift_reference_cannot_survive_a_concurrent_edit(self):
+        mid = archive_id(1, 50)
+        self.add(mid, "Хочу себе телескоп")
+
+        def edit(instruction, payload, limit):
+            self.db.add_message(mid, "A", START, "Уже купил телескоп", START + 20, edited_at=START + 20)
+            return {"advice": [{"ref": "m1", "idea": "Телескоп", "why": "Для наблюдений."}]}
+
+        self.ai.call.side_effect = edit
+        answer = await self.history.ask("Что подарить себе?", DAY, "A")
+        self.assertIn("переписка изменилась", answer)
+        self.assertNotIn("телескоп", answer.casefold())
 
     async def test_self_gift_separates_personal_wishes_from_unrelated_questions(self):
         self.cfg.names = ("Солнышко", "Котик")

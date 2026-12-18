@@ -25,7 +25,7 @@ from telegram.ext import (
 )
 
 from . import alerts, dialogue
-from .analysis import AI, InvalidAnswer, advice_key
+from .analysis import AI, InvalidAnswer, advice_key, failure_details
 from .config import Config
 from .diary import Diary
 from .focus import Focus
@@ -280,7 +280,7 @@ class PairBot:
                 )
                 return
             except (httpx.HTTPError, InvalidAnswer) as exc:
-                LOG.warning("Translation failed (%s)", type(exc).__name__)
+                LOG.warning("Translation failed error=%s", failure_details(exc))
                 await msg.reply_text(
                     "Не получилось перевести. Попробуй ещё раз через /translate.", do_quote=False
                 )
@@ -342,7 +342,8 @@ class PairBot:
                 await self.quota.notify(bot)
                 answer = "Дневная квота AI исчерпана. /quota покажет время обновления."
             except (httpx.HTTPError, InvalidAnswer) as exc:
-                LOG.warning("History request failed (%s)", type(exc).__name__, extra={"area": "history"})
+                LOG.warning("History request failed stage=%s error=%s",
+                            "summary" if day is not None else "ask", failure_details(exc), extra={"area": "history"})
                 answer = "Не удалось подготовить ответ по переписке. Попробуй ещё раз чуть позже."
         await msg.reply_text(answer, parse_mode="HTML", disable_web_page_preview=True)
 
@@ -721,7 +722,7 @@ class PairBot:
                 stamp,
                 stage,
                 (time.monotonic() - started) * 1000,
-                type(exc).__name__,
+                failure_details(exc),
             )
             return
         if advice is None or now() - stamp > 120 or not self.db.is_current(latest):

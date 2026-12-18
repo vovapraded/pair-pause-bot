@@ -10,7 +10,7 @@ import httpx
 import numpy as np
 
 from . import dialogue
-from .analysis import InvalidAnswer
+from .analysis import InvalidAnswer, failure_details
 from .dialogue import DIM
 from .quota import DailyQuotaExceeded, QuotaBlocked, record_quota_error, utc_day
 
@@ -88,8 +88,10 @@ class SemanticIndex:
         except DailyQuotaExceeded:
             raise
         except (httpx.HTTPError, InvalidAnswer, asyncio.TimeoutError, sqlite3.Error) as exc:
-            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else "-"
-            LOG.warning("Vector search unavailable (%s) stage=search status=%s", type(exc).__name__, status)
+            if isinstance(exc, httpx.HTTPStatusError):
+                LOG.warning("Vector search unavailable stage=search status=%d", exc.response.status_code)
+            else:
+                LOG.warning("Vector search unavailable stage=search error=%s", failure_details(exc))
             return []
 
     def pending(self):
@@ -128,5 +130,5 @@ class SemanticIndex:
             except (DailyQuotaExceeded, QuotaBlocked) as exc:
                 record_quota_error(self.db, exc)
             except (httpx.HTTPError, InvalidAnswer, sqlite3.Error) as exc:
-                LOG.warning("Embedding backfill paused (%s)", type(exc).__name__)
+                LOG.warning("Embedding backfill paused stage=index error=%s", failure_details(exc))
                 await asyncio.sleep(60)

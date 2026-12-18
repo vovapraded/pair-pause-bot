@@ -5,7 +5,7 @@ from itertools import pairwise
 
 import httpx
 
-from .analysis import InvalidAnswer
+from .analysis import InvalidAnswer, failure_details
 from .daily import DailySchedule
 from .horoscope_ideas import IDEAS, STYLES
 from .quota import DailyQuotaExceeded, QuotaBlocked, record_quota_error, utc_day
@@ -70,7 +70,7 @@ class Horoscope(DailySchedule):
             record_quota_error(self.db, exc)
             return idea
         except (httpx.HTTPError, InvalidAnswer) as exc:
-            LOG.warning("Horoscope generation failed (%s)", type(exc).__name__)
+            LOG.warning("Horoscope generation failed error=%s", failure_details(exc))
             return idea
         candidate = terms(forecast)
         if len(set(candidate).intersection(terms(idea))) < 2 or repeated(candidate, previous):

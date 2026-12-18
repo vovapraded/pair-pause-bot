@@ -1658,6 +1658,38 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(InvalidAnswer):
                 await AI(client, self.cfg).screen({"text": "реплика"}, [], [])
 
+    async def test_history_diagnostics_distinguish_rejections_without_model_content(self):
+        private = "private-api-payload"
+        self.mem.add_message(1, "B", STAMP, "Давно хочу телескоп", STAMP)
+        client = AsyncMock()
+        self.app.history.ai = AI(client, self.cfg)
+        for choice, reason in (
+            ({"finish_reason": "length", "message": {"content": private}}, "truncated"),
+            ({"message": {"content": private}}, "invalid_json"),
+            ({"message": {"content": "[]"}}, "invalid_object"),
+            ({"message": {}}, "invalid_model_response"),
+            ({"message": {"content": json.dumps({"points": [{"id": 1, "quote": private}]})}}, "quote_mismatch"),
+            ({"message": {"content": json.dumps({"advice": [{"ref": "m1", "idea": private, "why": ""}]})}},
+             "empty_text field=why"),
+            ({"message": {"content": json.dumps({"advice": [{"ref": "m1", "idea": private * 10}]})}},
+             "text_too_long field=idea"),
+        ):
+            with self.subTest(reason=reason):
+                client.post.return_value = httpx.Response(
+                    200, json={"choices": [choice]}, request=httpx.Request("POST", self.cfg.ai_url)
+                )
+                msg = self.update(3, 30, "@test_pair_bot что подарить себе на нг")
+                with self.assertLogs("pair_pause.history", level="INFO") as logs:
+                    await self.app.message(msg, self.ctx)
+                self.assertEqual(len(logs.records), 2)
+                self.assertEqual([r.levelname for r in logs.records], ["INFO", "WARNING"])
+                self.assertIn("attempt=2", logs.output[-1])
+                self.assertIn("fallback=wishes", logs.output[-1])
+                for entry in logs.output:
+                    self.assertIn("reason=" + reason, entry)
+                    for value in (private, "телескоп", "подарить", "test.local", "dummy"):
+                        self.assertNotIn(value, entry)
+
     async def test_import_persistence_dedup_and_no_telegram(self):
         export = {
             "type": "private_supergroup",

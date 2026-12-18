@@ -13,7 +13,7 @@ import httpx
 from imageio_ffmpeg import get_ffmpeg_exe
 from telegram.error import TelegramError
 
-from .analysis import InvalidAnswer
+from .analysis import InvalidAnswer, failure_details
 from .quota import DailyQuotaExceeded, QuotaBlocked, record_quota_error, utc_day
 from .semantic import RESERVE
 
@@ -138,7 +138,8 @@ class SpeechWorker:
                        WHERE id=? AND identity=? AND transcript IS NULL""",
                     (now + delay, job["id"], job["identity"]),
                 )
-            LOG.warning("Speech processing delayed (%s)", type(exc).__name__)
+            LOG.warning("Speech processing delayed attempt=%d retry_s=%d error=%s",
+                        job["attempts"] + 1, delay, failure_details(exc))
             return 30 if isinstance(exc, (httpx.HTTPError, InvalidAnswer)) else 1
         return 0.25
 

@@ -97,12 +97,50 @@ def read_advice(data, messages, previous):
 
 
 class InvalidAnswer(ValueError):
-    pass
+    # Only these fixed diagnostics may leave the process. Never log exception
+    # messages, model output, request URLs or the untrusted value that failed.
+    REASONS = frozenset({
+        "invalid text type", "empty text", "text too long", "truncated", "invalid object",
+        "invalid model response", "invalid json", "invalid pause target",
+        "invented evidence from absent speaker", "missing evidence from speaker",
+        "repeated or generic advice", "invalid history answer",
+        "invalid search period", "unknown citation id", "quote mismatch", "invalid citation",
+        "invalid gift references", "unknown gift reference", "missing gift references",
+        "wrong form of address", "invalid preference evidence", "invalid embedding batch",
+        "invalid speech response",
+    })
+    FIELDS = frozenset({"quote", "text", "idea", "why", "advice", "phrase", "inference"})
+
+    def __init__(self, *args, field=None):
+        super().__init__(*args)
+        self.field = field if type(field) is str and field in self.FIELDS else None
+
+    @property
+    def reason(self):
+        value = self.args[0] if self.args else None
+        return value.replace(" ", "_") if type(value) is str and value in self.REASONS else "unclassified"
 
 
-def clean(value, maximum):
-    if not isinstance(value, str) or not value.strip() or len(value) > maximum:
-        raise InvalidAnswer("invalid text")
+def failure_details(exc):
+    fields = [type(exc).__name__]
+    if isinstance(exc, InvalidAnswer):
+        fields.append(f"reason={exc.reason}")
+        if exc.field:
+            fields.append(f"field={exc.field}")
+    if isinstance(exc, httpx.HTTPStatusError):
+        fields.append(f"status={exc.response.status_code}")
+    if exc.__cause__ is not None:
+        fields.append(f"cause={type(exc.__cause__).__name__}")
+    return " ".join(fields)
+
+
+def clean(value, maximum, *, field=None):
+    if not isinstance(value, str):
+        raise InvalidAnswer("invalid text type", field=field)
+    if not value.strip():
+        raise InvalidAnswer("empty text", field=field)
+    if len(value) > maximum:
+        raise InvalidAnswer("text too long", field=field)
     return " ".join(value.split())
 
 
@@ -182,12 +220,18 @@ class AI:
             choice = result.json()["choices"][0]
             if choice.get("finish_reason") == "length":
                 raise InvalidAnswer("truncated")
-            data = json.loads(choice["message"]["content"])
-            if not isinstance(data, dict):
-                raise InvalidAnswer("invalid object")
-            return data
+            content = choice["message"]["content"]
+        except InvalidAnswer:
+            raise
         except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
             raise InvalidAnswer("invalid model response") from exc
+        try:
+            data = json.loads(content)
+        except (TypeError, ValueError) as exc:
+            raise InvalidAnswer("invalid json") from exc
+        if not isinstance(data, dict):
+            raise InvalidAnswer("invalid object")
+        return data
 
     async def horoscope(self, day, idea, style):
         instruction = """Напиши тёплый шуточный гороскоп для пары в отношениях на расстоянии.
@@ -250,9 +294,9 @@ class AI:
             try:
                 data = await self.call(instruction, payload, 700)
                 return read_advice(data, messages, previous)
-            except InvalidAnswer:
+            except InvalidAnswer as exc:
                 if attempt:
-                    LOG.warning("Advice unavailable (InvalidAnswer)")
+                    LOG.warning("Advice unavailable attempt=2 error=%s", failure_details(exc))
                     return None
                 payload["revision"] = (
                     "Скопируй короткую выдержку буквально из одного сообщения каждого писавшего "

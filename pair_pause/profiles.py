@@ -130,15 +130,21 @@ def topic_keys(text):
     }
 
 
-def gift_wishes(rows):
-    """Scan one person's chronological messages for short, explicit wishes."""
+def gift_wishes(db, start, end, actor, gender):
+    """Look beyond the model sample, checking later changes before each wish."""
     changed = set()
-    for row in reversed(rows):
+    for row in db.execute(
+        """SELECT h.* FROM searchable_history h WHERE h.id IN (SELECT id FROM personal_cues)
+           AND h.actor=? AND h.stamp>=? AND h.stamp<? ORDER BY h.stamp DESC,h.id DESC""",
+        (actor, start, end),
+    ):
         text = row["text"]
+        if not personal_statement(text, gender):
+            continue
         if is_update(text):
             changed.update(topic_keys(text))
             continue
-        if len(text) > 340 or "?" in text or re.search(r"\b(?:тебе|тебя|ему|ей|вам|подарить)\b", text, re.I):
+        if len(text) > 340 or re.search(r"\b(?:тебе|тебя|ему|ей|вам|подарить)\b", text, re.I):
             continue
         if PERSONAL_WISH.search(text) and not changed.intersection(topic_keys(text)):
-            yield row
+            yield dict(row)

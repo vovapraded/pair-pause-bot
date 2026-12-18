@@ -108,9 +108,11 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.db.import_history([row(1, START, "Привет")])
         self.ai.call.side_effect = [{"start": None, "end": None, "queries": ["поезд"]}, {"points": []}]
         self.assertIn("не нашла", await self.history.ask("Какой поезд?", DAY, "A"))
-        for mid, quote in ((1, "несуществующая цитата"), (42, "привет")):
-            with self.assertRaises(InvalidAnswer):
+        for mid, quote, reason in ((1, "несуществующая цитата", "quote_mismatch"),
+                                   (42, "привет", "unknown_citation_id")):
+            with self.assertRaises(InvalidAnswer) as error:
                 verified_points({"points": [{"id": mid, "text": "Ответ", "quote": quote}]}, {1: "привет"})
+            self.assertEqual(error.exception.reason, reason)
 
     async def test_short_lookup_checks_claim_even_when_quote_matches(self):
         self.db.import_history([row(1, START, "Место пока не выбрали")])
