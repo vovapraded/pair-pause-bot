@@ -183,6 +183,8 @@ class AI:
         system = instruction
         if "asked_by" in payload or instruction.startswith(GUIDE):
             for role, name in zip("AB", self.cfg.names, strict=True):
+                if "names" in payload and role not in payload["names"]:
+                    continue
                 gender = participant_gender(name)
                 if gender:
                     system += f"\n{role} ({name}) — {gender} род."

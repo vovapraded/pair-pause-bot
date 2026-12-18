@@ -71,22 +71,26 @@ class ParticipantTests(unittest.IsolatedAsyncioTestCase):
         )
         history = History(cfg, self.db, AI(client, cfg))
         today = date.today()
-        for question, references in (
-            ("пожелай доброй ночи солнышку красиво", {"A": "солнышку"}),
-            ("Пожелай доброй ночи красиво!", {}),
-            ("Поздравь @season_one с победой", {"A": "@season_one"}),
-            ("Придумай тёплое пожелание Котику", {"B": "Котику"}),
+        for question, actor, references, names in (
+            ("пожелай доброй ночи солнышку красиво", "B", {"A": "солнышку"}, {"A": "Солнышко"}),
+            ("Пожелай доброй ночи красиво!", "B", {}, {"B": "Котик"}),
+            ("Пожелай доброй ночи красиво!", "A", {}, {"A": "Солнышко"}),
+            ("Поздравь @season_one с победой", "B", {"A": "@season_one"}, {"A": "Солнышко"}),
+            ("Придумай тёплое пожелание Котику", "A", {"B": "Котику"}, {"B": "Котик"}),
         ):
-            with self.subTest(question=question):
+            with self.subTest(question=question, actor=actor):
                 client.reset_mock()
-                self.assertEqual(await history.ask(question, today, "B"), "Ура!")
+                self.assertEqual(await history.ask(question, today, actor), "Ура!")
                 client.post.assert_awaited_once()
                 system, user = client.post.await_args.kwargs["json"]["messages"]
                 self.assertNotIn("анекдот", system["content"].casefold())
                 self.assertNotIn("видеосвяз", system["content"].casefold())
                 payload = json.loads(user["content"])
                 self.assertEqual(payload.get("references", {}), references)
-                self.assertEqual(payload["asked_by"], "B")
+                self.assertEqual(payload["asked_by"], actor)
+                self.assertEqual(payload["names"], names)
+                for other in set(cfg.names) - set(names.values()):
+                    self.assertNotIn(other, system["content"])
                 self.assertEqual(payload["question"], question)
                 allowed = {"question", "today", "asked_by", "names", "references", "participants"}
                 self.assertLessEqual(set(payload), allowed)

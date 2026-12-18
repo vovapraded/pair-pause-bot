@@ -134,8 +134,8 @@ CHAT = """Ответь по-русски, прямо и естественно. 
 
 GREETING = CHAT + """
 Напиши только готовое пожелание или поздравление в запрошенном стиле. Обратись прямо к адресату из question.
-Для участника пары возьми имя из names, учитывай references. Если адресат не указан, обратись к автору
-запроса (asked_by) по имени. Не добавляй вступление, пояснения и другие темы."""
+В names даны имена упомянутых участников. Если адресат не указан, в names только имя автора запроса.
+В этом случае начни с обращения к нему по имени. Не добавляй вступление, пояснения и другие темы."""
 
 JOKE = CHAT + """
 Для анекдота о паре используй имена из names. Напиши 2–4 короткие реплики с доброй неожиданной концовкой."""
@@ -402,6 +402,9 @@ class History:
         plan = {"mode": direct} if direct else await self.ai.call(PLAN, params, 480)
         mode = direct or route(plan, question, references)
         if mode in CHAT_MODES:
+            if mode == "greeting":
+                # Extra names can make the model address the partner instead of the sender.
+                params["names"] = {role: params["names"][role] for role in references or (actor,)}
             instruction, temperature = CHAT_MODES[mode]
             result = await self.ai.call(instruction, params, 1100, temperature=temperature)
             return prose(result.get("answer"), 2400)
