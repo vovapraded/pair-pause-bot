@@ -165,6 +165,22 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await new.quota.remaining(self.clock.return_value), 9985)
         self.assertFalse(new.quota.is_empty(self.clock.return_value))
 
+    async def test_communication_metrics_survive_quota_refusal_and_local_block(self):
+        pair = PairBot(self.cfg, self.db, AI(self.client, self.cfg))
+        now = datetime(2026, 12, 3, 10, tzinfo=self.cfg.zone)
+        msg = SimpleNamespace(date=now, reply_text=AsyncMock())
+        for mid, ago in enumerate((17, 1), 1):
+            stamp = int((now - timedelta(days=ago)).timestamp())
+            self.db.add_message(mid, "B", stamp, "Привет", stamp)
+        self.client.post.return_value = httpx.Response(
+            429, json={"errors": [{"code": 3036}]}, request=httpx.Request("POST", "https://test")
+        )
+        for _ in range(2):
+            await pair.answer_question(msg, self.bot, "A", None, "Как изменилось наше общение за последний месяц?")
+            self.assertIn("Активность в переписке", msg.reply_text.await_args.args[0])
+            self.assertTrue(pair.quota.rejected(self.day))
+        self.client.post.assert_awaited_once()
+
     async def test_limit_reached_between_attempts_cancels_retry(self):
         pair = PairBot(self.cfg, self.db, AI(self.client, self.cfg))
         self.client.post.return_value = httpx.Response(503, request=httpx.Request("POST", "https://test"))

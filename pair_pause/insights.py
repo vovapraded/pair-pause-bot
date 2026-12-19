@@ -3,12 +3,16 @@
 import html
 import re
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from .dialogue import source_id
 from .profiles import spread
 
 CALL = re.compile(r"\b(?:созв[ао]н\w*|(?:пере|по|до|видео)?звон\w*|(?:набер|набир)\w*|трубк\w*|фейстайм\w*|facetime)\b")
+ZOOM = re.compile(
+    r"""(?<![\w/=&])https://yandex\.zoom\.us/j/[0-9]+/?(?=$|[\s?#)\]}>»"']|[.,:;!](?:\s|$))""", re.I
+)
+CALL_WINDOW = 45 * 60
 EXCLUDE = re.compile(
     r"\b(?:не|нет|нельзя|сорвал\w*|пропуст\w*|пропущ\w*|отмен\w*|без|если|вчера|завтра|"
     r"мам\w*|пап\w*|коллег\w*|рабоч\w*|клиент\w*|начальн\w*|врач\w*|родител\w*|"
@@ -106,46 +110,55 @@ def call_report(rows, cfg):
         i = positions[source]
         positions[source] += 1
         text = " ".join(row["text"].lower().split())
-        if not CALL.search(text):
+        zoom = bool(ZOOM.search(text))
+        if not zoom and not CALL.search(text):
             continue
         mentions += 1
-        accepted = agreed_now(chats[source], i, text)
-        if accepted and (not agreements or accepted["stamp"] - agreements[-1]["stamp"] > 45 * 60):
-            agreements.append(accepted)
-        if EXCLUDE.search(text):
-            continue
         stamp = row["stamp"]
         when = datetime.fromtimestamp(stamp, cfg.zone)
-        if DIAL.fullmatch(text):
-            attempts.append(when)
-            last_attempt[source] = when
-            continue
-        if not (STARTED.search(text) or AFTER.search(text)):
-            continue
-        explicit = CLOCK.search(text) if STARTED.search(text) else None
-        hour = int(explicit[1]) if explicit else None
-        if hour is not None and 1 <= hour < 12 and "вечера" in text:
-            hour += 12
-        if hour is None and not AFTER.search(text) and re.search(r"\b(?:сейчас|только что|уже|в звонке|трубку)\b", text):
-            hour = when.hour
-        if events and stamp - events[-1]["last"] <= 45 * 60:
+        if zoom:
+            hour, explicit = when.hour, None
+        else:
+            accepted = agreed_now(chats[source], i, text)
+            if accepted and (not agreements or accepted["stamp"] - agreements[-1]["stamp"] > CALL_WINDOW):
+                agreements.append(accepted)
+            if EXCLUDE.search(text):
+                continue
+            if DIAL.fullmatch(text):
+                attempts.append(when)
+                last_attempt[source] = when
+                continue
+            if not (STARTED.search(text) or AFTER.search(text)):
+                continue
+            explicit = CLOCK.search(text) if STARTED.search(text) else None
+            hour = int(explicit[1]) if explicit else None
+            if hour is not None and 1 <= hour < 12 and "вечера" in text:
+                hour += 12
+            if hour is None and not AFTER.search(text) and re.search(r"\b(?:сейчас|только что|уже|в звонке|трубку)\b", text):
+                hour = when.hour
+        if events and stamp - events[-1]["last"] <= CALL_WINDOW:
             event = events[-1]
             event["last"] = stamp
-            if hour is not None and (explicit or event["hour"] is None):
-                event.update(hour=hour, id=row["id"], when=when)
+            # The first invitation takes precedence over nearby text and re-sent links.
+            if not event["zoom"] and hour is not None and (zoom or explicit or event["hour"] is None):
+                event.update(hour=hour, id=row["id"], when=when, zoom=zoom)
             continue
         attempt = last_attempt.get(source)
-        if hour is None and attempt and 0 <= stamp - attempt.timestamp() <= 45 * 60:
+        if hour is None and attempt and 0 <= stamp - attempt.timestamp() <= CALL_WINDOW:
             hour = attempt.hour
-        events.append({"id": row["id"], "when": when, "last": stamp, "hour": hour})
+        events.append(dict(id=row["id"], when=when, first=stamp, last=stamp, hour=hour, zoom=zoom))
 
     hours = [e["hour"] for e in events if e["hour"] is not None]
-    proxies = [r for r in agreements if not any(abs(r["stamp"] - e["last"]) <= 45 * 60 for e in events)]
+    proxies = [r for r in agreements if not any(
+        e["first"] - CALL_WINDOW <= r["stamp"] <= e["last"] + CALL_WINDOW for e in events
+    )]
     approximate = [datetime.fromtimestamp(r["stamp"], cfg.zone).hour for r in proxies]
     if hours:
         result = "Оценка времени созвонов по переписке — " + histogram(hours) + "."
         if len(hours) < 3 or max(Counter(hours).values()) == 1:
             result += " Устойчивого привычного времени по этим данным не видно."
+        if invitations := sum(e["zoom"] for e in events):
+            result += f"\nЗа начало созвона принимаю время отправки первой ссылки Zoom в эпизоде. Таких эпизодов — {invitations}."
     elif not approximate:
         result = "Надёжно определить обычное время созвонов по переписке не получилось."
     else:
@@ -165,7 +178,7 @@ def call_report(rows, cfg):
         result += f"\nОтдельно реплики о наборе номера — {histogram(t.hour for t in attempts)}. Это ещё не подтверждение разговора."
     result += (
         f"\n<i>Время по {html.escape(cfg.zone.key)}. Системных записей звонков нет. "
-        "Предложения без согласия в оценку не входят.</i>"
+        "Одного предложения созвониться недостаточно.</i>"
     )
     examples = [(e["id"], e["when"]) for e in events if e["hour"] is not None]
     if not examples:
@@ -193,9 +206,35 @@ def activity(rows, cfg, term=None):
     )
 
 
-def relationship_context(db, rows, start, end, zone, conflicts):
+def activity_comparison(metrics, names):
+    """Compare calendar days, including silent ones, using the full message counts."""
+    lines = ["<b>Активность в переписке</b>"]
+    rates = []
+    for part in metrics:
+        lo, hi = (date.fromisoformat(part[key]) for key in ("start", "end"))
+        rates.append(part["messages"] / ((hi - lo).days + 1))
+        authors = ", ".join(
+            f"{html.escape(name)} — {part['by_author'].get(role, 0)}" for role, name in names.items()
+        )
+        dates = f"{lo:%d.%m.%Y}" if lo == hi else f"{lo:%d.%m.%Y}–{hi:%d.%m.%Y}"
+        lines.append(f"{dates} · сообщений — {part['messages']} ({authors}).")
+    if len(rates) < 2 or not all(rates):
+        lines.append("Для сравнения нужны сообщения в обеих частях периода.")
+    else:
+        before, after = rates
+        change = (after / before - 1) * 100
+        direction = "больше" if change > 0 else "меньше"
+        delta = f"на {abs(change):.1f}% {direction}" if abs(change) >= 0.05 else "примерно столько же"
+        daily = " → ".join(f"{r:.2f}".rstrip("0").rstrip(".") for r in rates)
+        rates_text = f"{daily} ({delta})".replace(".", ",")
+        lines.append(f"В среднем за день — {rates_text}.")
+    return "\n".join(lines)
+
+
+def relationship_context(db, rows, start, end, zone, conflicts, *, days=(None, None)):
     """Calculate metrics over all turns. Use time-stratified windows for interpretation."""
-    first, last = [datetime.fromtimestamp(r["stamp"], zone).date() for r in (rows[0], rows[-1])]
+    first = days[0] or datetime.fromtimestamp(rows[0]["stamp"], zone).date()
+    last = days[1] or datetime.fromtimestamp(rows[-1]["stamp"], zone).date()
     middle = first + timedelta(days=((last - first).days + 1) // 2)
     metrics = []
     samples = {}

@@ -470,6 +470,52 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("эпизодов — 0", result)
         self.assertIn("00–01", result)
 
+    async def test_first_zoom_link_sets_episode_time_and_source_even_across_midnight(self):
+        url = "https://yandex.zoom.us/j/123456789"
+        self.add(10, "Мы созвонились в 21:00", 23 * 3600 + 50 * 60)
+        self.add(11, url, 86390, "B")
+        self.add(12, url, 86410)
+        self.add(13, "Созвонились в 00:01", 86460)
+        self.add(14, "Спасибо за звонок", 86400 + 15 * 60)
+        self.add(15, "Давай сюда? " + url + "?pwd=example", 2 * 86400 + 90)
+        answer = await self.history.ask("Во сколько мы обычно созваниваемся?", DAY, "B")
+        self.ai.call.assert_not_awaited()
+        self.assertIn("23–00 ч (1), 00–01 ч (1)", answer)
+        self.assertIn("первой ссылки Zoom", answer)
+        self.assertIn("эпизодов — 2, с оценкой времени — 2", answer)
+        self.assertIn("123456/11", answer)
+        self.assertIn("123456/15", answer)
+        self.assertNotIn("21–22", answer)
+        self.assertNotIn(url, answer)
+        self.assertNotIn("pwd", answer)
+
+    async def test_zoom_only_counts_exact_host_and_numeric_meetings_within_period(self):
+        url = "https://yandex.zoom.us/j/123"
+        self.add(1, url, 86399)
+        for i, bad in enumerate((
+            "https://zoom.us/j/123", "https://notyandex.zoom.us/j/123",
+            "https://yandex.zoom.us.example/j/123", "https://yandex.zoom.us/j/abc",
+            url + "abc", url + "/extra", "https://example.org/?url=" + url,
+        )):
+            self.add(i + 2, bad, 86400 + i * 3600)
+        self.add(archive_id(1, 80), "Ссылка (" + url + ").", 86400 + 19 * 3600, "B")
+        self.add(20, url, 2 * 86400)
+        self.ai.call.return_value = {"mode": "calls", "start": "2026-12-02", "end": "2026-12-02"}
+        answer = await self.history.ask("Во сколько созванивались 2 декабря?", DAY, "A")
+        self.assertIn("упоминаний — 1", answer)
+        self.assertIn("19–20 ч (1)", answer)
+        self.assertIn("архив 1 · 02.12 19:00", answer)
+        self.assertNotIn("t.me", answer)
+
+    async def test_zoom_supersedes_agreement_even_with_later_follow_up(self):
+        self.add(1, "Созвонимся?")
+        self.add(2, "Да", 10, actor="B")
+        self.add(3, "https://yandex.zoom.us/j/123", 1200)
+        self.add(4, "Спасибо за звонок", 3000)
+        answer = await self.history.ask("Во сколько мы обычно созваниваемся?", DAY, "B")
+        self.assertIn("00–01 ч (1)", answer)
+        self.assertNotIn("договорённости", answer)
+
     async def test_agreement_and_gap_are_a_separate_estimate_not_a_call(self):
         for i, reply in enumerate(("Давай!", "Нет", "Да, но через час", "Не могу", "Ок?")):
             t = i * 86400 + 22 * 3600
@@ -539,6 +585,105 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("из 1000", answer)
         self.assertIn("время и планы (1)", answer)
         self.assertIn("Предположение", answer)
+
+    async def test_month_comparison_survives_two_unknown_citations_and_counts_every_day(self):
+        begin = -11 * 86400  # 20 November at local midnight
+        self.add(1, "До периода", begin - 1)
+        for i in range(150):
+            self.add(i + 2, "Первая часть", begin + i)
+        for i in range(300):
+            self.add(i + 152, "Вторая часть", 4 * 86400 + i, "B")
+        self.add(452, "После периода", 19 * 86400)
+        self.ai.call.return_value = {
+            "points": [{"id": 99999, "text": "Домысел", "quote": "Вторая часть"}],
+            "inference": "Недостоверный вывод",
+        }
+        with self.assertLogs("pair_pause.history", "INFO") as logs:
+            answer = await self.history.ask("Как изменилось наше общение за последний месяц?", date(2026, 12, 19), "B")
+        self.assertEqual(self.ai.call.await_count, 2)
+        self.assertIn("unknown_citation_id", " ".join(logs.output))
+        payload = self.ai.call.await_args.args[1]
+        self.assertIn("revision", payload)
+        self.assertEqual(payload["mode"], "relationship")
+        self.assertEqual([m["messages"] for m in payload["metrics"]], [150, 300])
+        self.assertLess(len(payload["messages"]), 450)
+        self.assertEqual({m["text"] for m in payload["messages"]}, {"Первая часть", "Вторая часть"})
+        for part in ("20.11.2026–04.12.2026", "05.12.2026–19.12.2026", "Солнце — 150",
+                     "Луна — 300", "10 → 20", "на 100,0% больше"):
+            self.assertIn(part, answer)
+        for part in ("Домысел", "Недостоверный", "Не удалось", "t.me"):
+            self.assertNotIn(part, answer)
+
+    async def test_comparison_maps_short_ids_and_reply_links_back_to_verified_sources(self):
+        first = archive_id(1, 56789)
+        self.add(first, "Как насчёт прогулки?", -8 * 86400)
+        self.db.add_message(first + 1, "B", START - 8 * 86400 + 10, "Давай", START, reply_to=first)
+        self.add(501, "Пойдём в музей?", 6 * 86400)
+        self.ai.call.return_value = {
+            "points": [{"id": 1, "quote": "прогулки", "text": "Предложение погулять."},
+                       {"id": 3, "quote": "музей", "text": "Появилась идея сходить в музей."}],
+            "inference": "В обоих отрывках есть идеи для встреч.",
+        }
+        answer = await self.history.ask("Как изменилось наше общение за последний месяц?", DAY, "A", reply_id=501)
+        self.ai.call.assert_awaited_once()
+        messages = self.ai.call.await_args.args[1]["messages"]
+        self.assertEqual(self.ai.call.await_args.args[1]["reply_to"]["id"], 3)
+        self.assertEqual([m["id"] for m in messages], [1, 2, 3])
+        self.assertEqual(messages[1]["reply_to_id"], 1)
+        self.assertIn("Предположение", answer)
+        self.assertIn("архив 1 · 23.11", answer)
+        self.assertIn("123456/501", answer)
+        self.assertIn("3 из 3", answer)
+
+    async def test_comparison_retries_when_both_examples_come_from_the_same_half(self):
+        self.add(7, "Книга", -10 * 86400)
+        self.add(8, "Фильм", -9 * 86400)
+        self.add(9, "Музей", 0)
+        points = [{"id": i, "quote": text, "text": text} for i, text in enumerate(("Книга", "Фильм", "Музей"), 1)]
+        self.ai.call.side_effect = [
+            {"points": points[:2], "inference": "Неверное сравнение"},
+            {"points": points[1:], "inference": "Встречаются разные идеи."},
+        ]
+        answer = await self.history.ask("Как изменилось наше общение?", DAY, "B")
+        self.assertIn("revision", self.ai.call.await_args.args[1])
+        self.assertNotIn("Неверное сравнение", answer)
+        self.assertIn("123456/9", answer)
+
+    async def test_comparison_without_evidence_or_model_only_shows_local_metrics(self):
+        self.add(101, "Книга", -10 * 86400)
+        self.add(102, "Фильм", 10)
+        for response in ({"points": [], "inference": "Домысел"}, httpx.ReadTimeout("offline")):
+            self.ai.call.side_effect = [response]
+            answer = await self.history.ask("Что изменилось в нашей переписке за последние 30 дней?", DAY, "B")
+            self.assertIn("Активность", answer)
+            self.assertIn("столько же", answer)
+            self.assertNotIn("Домысел", answer)
+            self.assertNotIn("Фильм", answer)
+
+    async def test_comparison_drops_edited_evidence_after_resolving_short_ids(self):
+        self.add(55, "Книга", -10 * 86400)
+        self.add(99, "Фильм", 10)
+
+        def edit_before_reply(prompt, payload, limit):
+            self.db.add_message(99, "A", START + 10, "Выставка", START + 30, edited_at=START + 30)
+            return {"points": [{"id": 1, "quote": "Книга", "text": "Книга"},
+                               {"id": 2, "quote": "Фильм", "text": "Фильм"}],
+                    "inference": "Стали обсуждать кино."}
+
+        self.ai.call.side_effect = edit_before_reply
+        answer = await self.history.ask("Как изменилось наше общение за последний месяц?", DAY, "A")
+        self.assertIn("изменилась", answer)
+        self.assertNotIn("Фильм", answer)
+        self.assertNotIn("кино", answer)
+
+    async def test_comparison_does_not_infer_trends_from_one_half(self):
+        self.add(1, "Только сегодня", 9 * 86400)
+        answer = await self.history.ask("Как изменилось наше общение за последнюю неделю?", DAY, "B")
+        self.assertIn("04.12.2026–06.12.2026 · сообщений — 0", answer)
+        self.assertIn("07.12.2026–10.12.2026 · сообщений — 1", answer)
+        self.assertIn("Для сравнения", answer)
+        self.assertNotIn("%", answer)
+        self.ai.call.assert_not_awaited()
 
     async def test_semantic_only_candidate_and_timeout_at_verification(self):
         self.add(1, "Встречаемся у дуба")

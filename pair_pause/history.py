@@ -12,10 +12,10 @@ import httpx
 from . import dialogue
 from .analysis import InvalidAnswer, clean, failure_details
 from .config import participant_gender, participant_references
-from .insights import activity, call_report, link, relationship_context
+from .insights import activity, activity_comparison, call_report, link, relationship_context
 from .memory import ai_rows, search_tokens
 from .profiles import gift_wishes, memories, personal_interests, personal_statement
-from .quota import DailyQuotaExceeded
+from .quota import DailyQuotaExceeded, QuotaBlocked, record_quota_error
 from .semantic import SemanticIndex
 
 LOG = logging.getLogger(__name__)
@@ -159,6 +159,24 @@ def query_variants(plan):
     if not isinstance(phrases, list):
         return []
     return [s[:180] for s in phrases if isinstance(s, str) and s.strip()][:4]
+
+
+def trend_dates(question, today):
+    """Resolve common comparisons locally, leaving other date expressions to the planner."""
+    q = " ".join(question.casefold().strip(" ?!.").split())
+    match = re.fullmatch(
+        r"(?:как (?:изменилось|менялось|поменялось) (?:наше )?общение|"
+        r"как (?:изменилась|менялась|поменялась) (?:наша )?переписка|"
+        r"что изменилось в (?:нашем общении|нашей переписке))"
+        r"(?: за (?:(?P<month>(?:последний )?месяц|(?:последние )?30 дней)|"
+        r"(?P<week>(?:последнюю )?неделю|(?:последние )?7 дней)))?", q
+    )
+    if not match:
+        return None
+    if not match.lastindex:
+        return None, None
+    length = 30 if match["month"] else 7
+    return today - timedelta(days=length - 1), today
 
 
 def direct_mode(question, *, references=False, follow_up=False):
@@ -326,7 +344,7 @@ def verified_points(data, sources, *, verbatim=False, strict=False):
     return points
 
 
-def insight_points(result, messages, *, recommend, for_reader):
+def insight_points(result, messages, *, strict, for_reader):
     """Resolve short gift references locally. Only primary messages are citable."""
     ideas = result.get("advice")
     if for_reader and isinstance(ideas, list) and any(isinstance(i, dict) and "ref" in i for i in ideas):
@@ -348,7 +366,7 @@ def insight_points(result, messages, *, recommend, for_reader):
     if for_reader and messages and "points" not in result:
         raise InvalidAnswer("missing gift references")
     sources = {m["id"]: " ".join(m["text"].casefold().split()) for m in messages}
-    return verified_points({"points": result.get("points", [])}, sources, verbatim=for_reader, strict=recommend)
+    return verified_points({"points": result.get("points", [])}, sources, verbatim=for_reader, strict=strict)
 
 
 class History:
@@ -395,6 +413,9 @@ class History:
         references = participant_references(self.cfg, question)
         if references:
             params["references"] = references
+        days = trend_dates(question, today)
+        if days is not None:
+            return await self.communication_trend(params, days)
         direct = direct_mode(question, references=bool(references), follow_up=bool(anchor or previous))
         if (not direct and not previous and not self.db.history_count(*ALL_TIME)
                 and re.search(r"(?i)\b(?:решили|договорились|переписк\w*|обсуждали|писали)\b", question)):
@@ -490,6 +511,36 @@ class History:
                 previous_ids = ids
                 queries = variants
         return NO_ANSWER
+
+    async def communication_trend(self, params, days):
+        start, end = date_range(*days, self.cfg.zone)
+        rows = self.db.history_rows(start, end)
+        if not rows:
+            return "За этот период в истории нет сохранённых сообщений."
+        metrics, samples, _ = relationship_context(
+            self.db, rows, start, end, self.cfg.zone, conflicts=False, days=days,
+        )
+        answer = activity_comparison(metrics, params["names"])
+        if days[1]:
+            answer += " Сегодняшний день ещё не закончился."
+        if len(metrics) < 2 or not all(part["messages"] for part in metrics):
+            return answer
+        payload = {**params, "mode": "relationship", "metrics": metrics}
+        selected = {row["id"]: row for row in samples}
+        if reply := params.get("reply_to"):
+            nearby = self.db.history_context(reply["id"], start, end, radius=2)
+            selected.update((row["id"], row) for row in nearby)
+        samples = sorted(selected.values(), key=lambda row: (row["stamp"], row["id"]))
+        try:
+            details = await self.compose_insight(payload, samples, compare=True)
+        except (DailyQuotaExceeded, QuotaBlocked) as exc:
+            record_quota_error(self.db, exc)
+            return answer
+        if details == CHANGED:
+            return CHANGED
+        if details:
+            answer += f"\n\n{details}\n\n<i>Для разбора выбрано {len(samples)} из {len(rows)} сообщений.</i>"
+        return answer
 
     async def insight(self, params, plan, start, end, count):
         mode, question = plan["mode"], params["question"]
@@ -591,7 +642,7 @@ class History:
                 message.setdefault(side, []).append({"actor": other["actor"], "text": other["text"][:140]})
         return messages
 
-    async def compose_insight(self, payload, rows, ids=(), *, period=ALL_TIME):
+    async def compose_insight(self, payload, rows, ids=(), *, period=ALL_TIME, compare=False):
         mode = payload["mode"]
         actor = payload["asked_by"]
         for_reader = mode == "recommend" and payload["target"] == actor
@@ -607,6 +658,21 @@ class History:
             payload["messages"] = ai_rows(rows, self.cfg.zone, length=550 if mode == "advice" else 220)
             dialogue.mark_replies(self.db.db, payload["messages"])
         selected = {r["id"]: r for r in rows}
+        if compare:
+            instruction += (
+                " Сравни темы и стиль общения в двух периодах из metrics. Приведи примеры из обеих частей, "
+                "не повторяй числа и не обобщай по выборке. Копируй id и quote из messages."
+            )
+            # Keep long archive IDs out of the model's answer. Verify against the original rows below.
+            selected = dict(enumerate(rows, 1))
+            midpoint = midnight(date.fromisoformat(payload["metrics"][1]["start"]), self.cfg.zone)
+            refs = {r["id"]: ref for ref, r in selected.items()}
+            for message in payload["messages"]:
+                message["id"] = refs[message["id"]]
+                if "reply_to_id" in message:
+                    message["reply_to_id"] = refs[message["reply_to_id"]]
+            if reply := payload.get("reply_to"):
+                payload["reply_to"] = {**reply, "id": refs.get(reply["id"])}
         gender = participant_gender(payload["reader"])
         try:
             for attempt in (1, 2):
@@ -614,8 +680,12 @@ class History:
                     step = "model"
                     result = await self.ai.call(instruction, payload, 1500)
                     step = "evidence"
-                    points = insight_points(result, payload["messages"], recommend=mode == "recommend",
+                    points = insight_points(result, payload["messages"], strict=mode == "recommend" or compare,
                                             for_reader=for_reader)
+                    if compare and points:
+                        halves = {selected[p["id"]]["stamp"] < midpoint for p in points[:3]}
+                        if len(halves) != 2:
+                            raise InvalidAnswer("invalid citation")
                     step = "advice"
                     advice = format_advice(result) if wants_advice else None
                     step = "address"
@@ -634,6 +704,8 @@ class History:
                         "Верни только advice. Для каждой идеи скопируй ref из messages. Не пиши id и цитаты."
                         if for_reader else "Скопируй id и quote буквально."
                     )
+                    if compare:
+                        payload["revision"] += " Дай по одному примеру из каждого периода или верни пустой points."
                     if wants_advice:
                         payload["revision"] += " Заполни advice даже без примеров."
                         if gender:
@@ -677,18 +749,22 @@ class History:
             if gift:
                 wishes = list(islice(gift_wishes(self.db.db, *period, actor, gender), 3))
                 fallback = "wishes" if wishes else "general"
+            elif compare:
+                fallback = "metrics"
             elif mode == "relationship":
                 fallback = "unverified"
             LOG.warning("History request failed stage=%s step=%s attempt=%d error=%s candidates=%d fallback=%s",
                         mode, step, attempt, failure_details(exc), len(payload["messages"]), fallback)
             if gift:
                 return self.gift_fallback(payload["reader"], wishes)
+            if compare:
+                return ""
             matched = [selected[mid] for mid in ids if mid in selected]
             if mode == "relationship":
                 lines = ["Не удалось проверить выводы по этим примерам."]
             else:
                 return self.current_quotes(matched or rows)
-        return "\n\n".join(lines) or NO_ANSWER
+        return "\n\n".join(lines) or ("" if compare else NO_ANSWER)
 
     def gift_fallback(self, reader, wishes):
         """Use only the reader's unchanged words when the model is unavailable."""
