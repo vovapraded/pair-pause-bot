@@ -29,6 +29,7 @@ from .analysis import AI, InvalidAnswer, advice_key, failure_details
 from .config import Config
 from .diary import Diary
 from .focus import Focus
+from .gaps import Gaps
 from .history import History
 from .horoscope import Horoscope
 from .memory import Memory, Moderation, ai_rows
@@ -58,6 +59,7 @@ MODERATION_ARGS = {
 }
 HELP = """Я помогаю взять паузу в споре.
 /automute — выбрать реакцию на агрессию. Можно оставить советы без мута или совсем отключить проверку.
+/gaps — настроить предупреждения о прерванном диалоге. /gaps выкл — отключить, /gaps вкл — включить.
 /focus — без таймера, /focus 30 минут или /focus 2 часа — на время. Выйти может каждый. После фокуса я верну сообщения в чат. «Стереть всё» очищает только твою очередь.
 /horoscope — время тихого гороскопа для двоих. Изменить его можно через /horoscope 09:30.
 /checkin — время вечернего опроса. Изменить: /checkin 22:45.
@@ -129,6 +131,7 @@ class PairBot:
         self.followup_slots = asyncio.Semaphore(2)
         self.pause_lock = asyncio.Lock()
         self.focus = Focus(cfg, db, self.pause_lock, lambda: now())
+        self.gaps = Gaps(cfg, db)
 
     def actor(self, update):
         m = update.message or update.edited_message
@@ -157,6 +160,10 @@ class PairBot:
                 text, keyboard = self.moderation_menu()
             if arg and mode is None:
                 text = "Настройка не изменилась. Выбери режим кнопкой.\n\n" + text
+            await msg.reply_text(text, reply_markup=keyboard)
+            return
+        elif cmd == "/gaps":
+            text, keyboard = self.gaps.configure(arg, msg.message_id)
             await msg.reply_text(text, reply_markup=keyboard)
             return
         elif cmd == "/focus":
@@ -636,6 +643,12 @@ class PairBot:
             with self.db.db:
                 if self.db.queue_speech(msg.message_id, actor, stamp, media, edited_at=changed) and not body:
                     dialogue.record_reply(self.db.db, msg.message_id, parent_id)
+        if not edited and not excluded and self.gaps.observe(msg.message_id, actor, stamp):
+            job = self.gaps.notify(msg)
+            if dispatch:
+                context.application.create_task(job, update=update)
+            else:
+                await job
         if excluded or not body:
             if edited:
                 self.db.exclude_message(msg.message_id, actor, stamp, changed, keep_speech=bool(media))
@@ -775,6 +788,7 @@ def main():
                 [
                     ("help", "Как работает бот"),
                     ("automute", "Реакция на агрессию — мут, советы или отключение"),
+                    ("gaps", "Предупреждения о прерванном диалоге"),
                     ("focus", "Отложить сообщения без таймера или на время"),
                     ("horoscope", "Время ежедневного гороскопа для двоих"),
                     ("translate", "Сказать следующую фразу нежнее"),
@@ -812,7 +826,7 @@ def main():
     target = filters.Chat(cfg.chat) & filters.User(cfg.people)
     app.add_handler(
         CommandHandler(
-            ["automute", "focus", "translate", "horoscope", "checkin", "diary", "kittens"],
+            ["automute", "gaps", "focus", "translate", "horoscope", "checkin", "diary", "kittens"],
             partial(handlers.command, dispatch=True),
             filters=target & filters.UpdateType.MESSAGE,
         )
@@ -850,6 +864,9 @@ def main():
     )
     app.add_error_handler(handlers.error)
     app.add_handler(CallbackQueryHandler(handlers.moderation_callback, pattern=r"^automute:[0-9]+:[012]$"))
+    app.add_handler(CallbackQueryHandler(
+        handlers.gaps.callback, pattern=r"^gaps:[0-9]+:(on|off|reset|repeat|[1-9][0-9]{0,3} [1-9][0-9]{0,3})$"
+    ))
     app.add_handler(CallbackQueryHandler(handlers.feedback, pattern=r"^pause:(yes|no)$"))
     app.add_handler(CallbackQueryHandler(
         handlers.focus.callback, pattern=r"^focus:(remember|clear|page:[0-9]{1,9})$"

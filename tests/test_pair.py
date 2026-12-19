@@ -625,6 +625,136 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(memory.db.close)
         return PairBot(self.cfg, memory, self.ai)
 
+    async def gap_message(self, mid, who, seconds, *, warn=False, voice=False):
+        update = self.update(mid, who, None if voice else "Привет")
+        msg = update.message
+        msg.date = datetime.fromtimestamp(STAMP + seconds, UTC)
+        if voice:
+            msg.voice = NS(file_id="sample", duration=3)
+        with patch("pair_pause.bot.now", return_value=STAMP + seconds):
+            await self.app.message(update, self.ctx)
+        if warn:
+            msg.reply_text.assert_awaited_once()
+            result = msg.reply_text.await_args
+            self.assertIn("прерванный диалог", result.args[0])
+            self.assertIn("полноценно пообщаться", result.args[0])
+            self.assertFalse(result.kwargs["do_quote"])
+        else:
+            msg.reply_text.assert_not_awaited()
+        return update
+
+    async def test_gaps_default_counts_and_resets_each_partner_separately_across_restart(self):
+        for mid in range(1, 14):
+            if mid == 6:
+                self.app = self.restart()
+            await self.gap_message(mid, 30 if mid % 2 else 20, (mid - 1) * 121, warn=mid in {6, 7, 12, 13})
+        self.assertEqual(self.ai.screen.await_count, 13)
+        self.bot.restrict_chat_member.assert_not_awaited()
+
+    async def test_gaps_bursts_use_last_message_and_exact_threshold_breaks_streak(self):
+        for mid, (sender, seconds) in enumerate((
+            (30, 0), (20, 121), (30, 122), (20, 243),  # Two slow replies from A.
+            (30, 244), (30, 400), (20, 520),           # Exactly 120 s after B's latest.
+            (30, 521), (20, 642), (20, 800),           # Still just one slow reply.
+            (30, 801), (20, 922), (30, 923), (20, 1044),
+        ), 1):
+            await self.gap_message(mid, sender, seconds, warn=mid == 14)
+
+    async def test_gaps_repeat_off_and_reenable_are_independent_of_moderation(self):
+        await self.app.command(self.update(1, 20, "/automute off"), self.ctx)
+        await self.app.command(self.update(2, 30, "/gaps@test_pair_bot 1 2 ПОВТОР"), self.ctx)
+        for mid, seconds in enumerate((0, 60, 61, 122, 123, 184, 185, 246), 3):
+            await self.gap_message(mid, 20 if mid % 2 else 30, seconds, warn=mid in {8, 10})
+        off = self.update(11, 20, "/gaps выкл")
+        await self.app.command(off, self.ctx)
+        self.app = self.restart()
+        for mid in range(12, 16):
+            await self.gap_message(mid, 20 if mid % 2 == 0 else 30, 247 + (mid - 12) * 61)
+        await self.app.command(self.update(16, 30, "/gaps on"), self.ctx)
+        await self.app.command(off, self.ctx)  # Old command cannot turn warnings off again.
+        for mid, seconds in enumerate((500, 561, 562, 623, 624, 685), 17):
+            await self.gap_message(mid, 20 if mid % 2 else 30, seconds, warn=mid in {20, 22})
+        self.assertEqual(self.mem.history_count(STAMP, STAMP + 700), 18)
+        self.ai.screen.assert_not_awaited()
+
+    async def test_gaps_ignore_edits_questions_commands_and_replays_but_count_voice(self):
+        await self.app.command(self.update(1, 20, "/gaps 1 1"), self.ctx)
+        original = await self.gap_message(2, 30, 0)
+        self.app.history_reply = AsyncMock()
+        for mid, who, text, chat in (
+            (3, 40, "Привет", None), (4, 20, "Привет", -123), (5, 20, "/help", None),
+            (6, 20, "@test_pair_bot вопрос", None),
+        ):
+            update = self.update(mid, who, text, chat)
+            update.message.date = datetime.fromtimestamp(STAMP + 70, UTC)
+            await self.app.message(update, self.ctx)
+            update.message.reply_text.assert_not_awaited()
+        edit = self.update(7, 20, "Правка").message
+        edit.date = edit.edit_date = datetime.fromtimestamp(STAMP + 71, UTC)
+        await self.app.message(NS(message=None, edited_message=edit, update_id=8), self.ctx)
+        edit.reply_text.assert_not_awaited()
+        voice = await self.gap_message(9, 20, 72, warn=True, voice=True)
+        await self.app.message(original, self.ctx)
+        await self.app.message(voice, self.ctx)
+        voice.message.reply_text.assert_awaited_once()
+        await self.gap_message(10, 30, 133, warn=True)
+
+    async def test_gaps_focus_breaks_a_streak_even_after_timer_expires(self):
+        await self.app.command(self.update(1, 20, "/gaps 1 2"), self.ctx)
+        await self.gap_message(2, 30, -62)
+        await self.gap_message(3, 20, -1)
+        await self.gap_message(4, 30, 0)
+        await self.app.command(self.update(5, 20, "/focus 2 минуты"), self.ctx)
+        queued = await self.gap_message(6, 20, 65)
+        queued.message.delete.assert_awaited_once()
+        await self.gap_message(7, 20, 130)
+        await self.gap_message(8, 30, 131)
+        await self.gap_message(9, 20, 192)
+        await self.gap_message(10, 30, 193)
+        await self.gap_message(11, 20, 254, warn=True)
+
+    async def test_gaps_menu_scope_invalid_input_and_stale_buttons(self):
+        menu = self.update(1, 20, "/gaps")
+        await self.app.command(menu, self.ctx)
+        rows = menu.message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
+
+        async def click(button, uid=30, chat=None):
+            click = self.release_button(uid, 10, chat=chat)
+            query = click.callback_query
+            query.data = button.callback_data
+            await self.app.gaps.callback(click, self.ctx)
+            return query
+
+        for uid, chat in ((40, self.cfg.chat), (20, -1234)):
+            command = self.update(2, uid, "/gaps off", chat)
+            await self.app.command(command, self.ctx)
+            command.message.reply_text.assert_not_awaited()
+            (await click(rows[-1][0], uid, chat)).edit_message_text.assert_not_awaited()
+        for arg in ("0 3", "2 -1", "3 0", "1 1 ошибка", "9" * 1000 + " 1"):
+            command = self.update(3, 30, "/gaps " + arg)
+            await self.app.command(command, self.ctx)
+            self.assertIn("не изменились", command.message.reply_text.await_args.args[0])
+        for row, col in ((0, 1), (1, 0), (2, 0), (3, 0)):
+            query = await click(rows[row][col])
+            updated = query.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+            stale = await click(rows[0][0])
+            self.assertIn("уже изменились", stale.answer.await_args.args[0])
+            rows = updated
+        settings = self.restart().gaps.settings()
+        self.assertEqual((settings.minutes, settings.count, settings.reset, settings.enabled),
+                         (3, 2, False, False))
+
+    async def test_gaps_telegram_failure_does_not_skip_history_or_moderation(self):
+        await self.app.command(self.update(1, 20, "/gaps 1 1 сброс"), self.ctx)
+        await self.gap_message(2, 30, 0)
+        reply = self.update(3, 20, "Да")
+        reply.message.date = datetime.fromtimestamp(STAMP + 61, UTC)
+        reply.message.reply_text.side_effect = TimedOut()
+        await self.app.message(reply, self.ctx)
+        reply.message.reply_text.assert_awaited_once()
+        self.assertEqual(self.mem.history_count(STAMP, STAMP + 62), 2)
+        self.assertEqual(self.ai.screen.await_count, 2)
+
     async def test_focus_without_timer_waits_for_manual_exit_even_after_restart(self):
         command = self.update(1, 20, "/focus")
         await self.app.command(command, self.ctx)
